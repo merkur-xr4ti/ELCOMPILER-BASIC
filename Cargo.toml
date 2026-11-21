@@ -1,0 +1,11 @@
+[package]
+name = "elcompiler"
+version = "1.0.0"
+edition = "2021"
+description = "BASIC compiler for the Elcotel Series 5 payphone (Z180 program ROMs)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+strip = true
