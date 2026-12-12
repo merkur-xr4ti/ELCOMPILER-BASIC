@@ -183,6 +183,8 @@ pub enum Stmt {
     Out(Expr, Expr),
     Poke(Expr, Expr),
     ClearKeys,
+    /// Switch the board off until the handset is lifted or the line rings.
+    Sleep,
     /// Take the line with the modem (answer a data call).
     Answer,
     /// Let go of the line and switch the modem off.
@@ -227,7 +229,7 @@ pub const FUNCTIONS: &[(&str, usize, usize, bool)] = &[
 const KEYWORDS: &[&str] = &[
     "LET", "PRINT", "IF", "THEN", "ELSE", "ELSEIF", "END", "ENDIF", "FOR", "TO", "STEP", "NEXT", "WHILE", "WEND", "DO", "LOOP",
     "UNTIL", "EXIT", "GOTO", "GOSUB", "RETURN", "DIM", "PAUSE", "SAY", "DIAL", "COLLECT", "REFUND", "OUT", "POKE",
-    "CLEARKEYS", "STOP", "AND", "OR", "XOR", "NOT", "MOD", "REM", "MODEMON", "MODEMOFF", "MODEMOUT", "NVPOKE",
+    "CLEARKEYS", "STOP", "AND", "OR", "XOR", "NOT", "MOD", "REM", "MODEMON", "MODEMOFF", "MODEMOUT", "NVPOKE", "SLEEP",
 ];
 
 pub fn is_reserved(w: &str) -> bool {
@@ -651,6 +653,7 @@ impl<'a> P<'a> {
             "COLLECT" => push(out, Stmt::Collect),
             "REFUND" => push(out, Stmt::Refund),
             "CLEARKEYS" => push(out, Stmt::ClearKeys),
+            "SLEEP" => push(out, Stmt::Sleep),
             "MODEMON" => push(out, Stmt::Answer),
             "MODEMOFF" => push(out, Stmt::HangUp),
             "MODEMOUT" => {

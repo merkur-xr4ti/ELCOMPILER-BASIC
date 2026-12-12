@@ -10,6 +10,8 @@ pub const CODE_START: u32 = 0x6500;
 const RAM_START: u32 = 0xE100;
 /// Keep at least 1 KB for the stack below FFFF.
 const RAM_END: u32 = 0xFC00;
+/// The same in an upgrade image, whose RAM ends at FD00 (lib.rs).
+const RAM_END_UPGRADE: u32 = 0xF900;
 const STR_SIZE: u32 = 32;
 const STR_MAX: usize = 31;
 
@@ -44,6 +46,177 @@ fn is_str(e: &Expr) -> bool {
         Expr::Call(f, _) => function(f).map(|f| f.2).unwrap_or(false),
         Expr::Bin("+", l, _) => is_str(l),
         _ => false,
+    }
+}
+
+/// A number expression's value when it is constant, as the program would
+/// work it out (16-bit, wrapping; comparisons -1 / 0). / and MOD are left to
+/// the runtime.
+fn fold(e: &Expr) -> Option<i64> {
+    let w = |v: i64| (v as i16) as i64;
+    match e {
+        // out of range: left for int() to refuse
+        Expr::Num(n) if (-32768..=65535).contains(n) => Some(w(*n)),
+        Expr::Neg(x) => fold(x).map(|v| w(v.wrapping_neg())),
+        Expr::Not(x) => fold(x).map(|v| w(!v)),
+        Expr::Call(f, a) if a.is_empty() && f == "TRUE" => Some(-1),
+        Expr::Call(f, a) if a.is_empty() && f == "FALSE" => Some(0),
+        Expr::Bin(op, l, r) if !is_str(l) && !is_str(r) => {
+            let (a, b) = (fold(l)? as i16, fold(r)? as i16);
+            let t = |c: bool| if c { -1 } else { 0 };
+            Some(match *op {
+                "+" => a.wrapping_add(b) as i64,
+                "-" => a.wrapping_sub(b) as i64,
+                "*" => a.wrapping_mul(b) as i64,
+                "AND" => (a & b) as i64,
+                "OR" => (a | b) as i64,
+                "XOR" => (a ^ b) as i64,
+                "=" => t(a == b),
+                "<>" => t(a != b),
+                "<" => t(a < b),
+                ">" => t(a > b),
+                "<=" => t(a <= b),
+                ">=" => t(a >= b),
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// An expression that is always -1 or 0: a comparison, TRUE / FALSE, the
+/// phone's yes/no functions, and NOT / AND / OR of those.
+fn boolean(e: &Expr) -> bool {
+    match e {
+        Expr::Bin(op, l, r) => match *op {
+            "=" | "<>" | "<" | ">" | "<=" | ">=" => true,
+            "AND" | "OR" => boolean(l) && boolean(r),
+            _ => false,
+        },
+        Expr::Not(x) => boolean(x),
+        Expr::Call(f, a) if a.is_empty() => {
+            matches!(f.as_str(), "TRUE" | "FALSE" | "OFFHOOK" | "ONHOOK" | "RINGING" | "ANSWERED" | "CARRIER" | "PROGBUTTON")
+        }
+        _ => false,
+    }
+}
+
+/// An expression whose working out changes nothing (it reads no key, coin
+/// or modem byte, and draws no random number), so it may be skipped.
+fn pure(e: &Expr) -> bool {
+    match e {
+        Expr::Num(_) | Expr::Str(_) | Expr::StrVar(_) | Expr::Var(_) => true,
+        Expr::Neg(x) | Expr::Not(x) => pure(x),
+        Expr::Bin(_, l, r) => pure(l) && pure(r),
+        Expr::Call(f, a) => !matches!(f.as_str(), "KEY" | "GETKEY" | "COIN" | "MODEMIN" | "RND" | "IN") && a.iter().all(pure),
+    }
+}
+
+/// The flag that means the opposite.
+fn invert(flag: &str) -> &'static str {
+    match flag {
+        "Z" => "NZ",
+        "NZ" => "Z",
+        "C" => "NC",
+        "NC" => "C",
+        "M" => "P",
+        "P" => "M",
+        "PE" => "PO",
+        _ => "PE",
+    }
+}
+
+/// Tidy the generated lines: a JP to the very next line goes, a load of what
+/// was just stored goes, and a conditional jump over a jump becomes one jump.
+fn peephole(out: &mut Vec<String>) {
+    let ins = |s: &str| s.strip_prefix("        ").map(|t| t.to_string());
+    let label = |s: &str| if !s.starts_with(' ') { s.strip_suffix(':').map(|t| t.to_string()) } else { None };
+    loop {
+        let mut changed = false;
+        let mut i = 0;
+        while i < out.len() {
+            let a = ins(&out[i]);
+            // JP X, then (labels including) X:
+            if let Some(t) = a.as_deref().and_then(|t| t.strip_prefix("JP ")) {
+                if !t.contains(',') && !t.starts_with('(') {
+                    let mut j = i + 1;
+                    let mut hit = false;
+                    while j < out.len() {
+                        match label(&out[j]) {
+                            Some(l) if l == t => {
+                                hit = true;
+                                break;
+                            }
+                            Some(_) => j += 1,
+                            None => break,
+                        }
+                    }
+                    if hit {
+                        out.remove(i);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            if i + 2 < out.len() {
+                // JP cc,L1 / JP L2 / L1:  ->  JP !cc,L2 / L1:
+                if let (Some(x), Some(y), Some(l)) = (a.as_deref(), ins(&out[i + 1]), label(&out[i + 2])) {
+                    if let (Some((cc, l1)), Some(l2)) = (x.strip_prefix("JP ").and_then(|t| t.split_once(',')), y.strip_prefix("JP ")) {
+                        if l1 == l && !l2.contains(',') && !l2.starts_with('(') && ["Z", "NZ", "C", "NC", "M", "P", "PE", "PO"].contains(&cc) {
+                            out[i] = format!("        JP {},{}", invert(cc), l2);
+                            out.remove(i + 1);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if i + 1 < out.len() {
+                // LD (V),HL / LD HL,(V): HL already holds it
+                if let (Some(x), Some(y)) = (a.as_deref(), ins(&out[i + 1])) {
+                    if let (Some(v), Some(w)) = (x.strip_prefix("LD (").and_then(|t| t.strip_suffix("),HL")), y.strip_prefix("LD HL,(").and_then(|t| t.strip_suffix(')'))) {
+                        if v == w {
+                            out.remove(i + 1);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
+    // a load of what HL already holds: storing HL somewhere keeps it, so
+    // "LD HL,5 / LD (A),HL / LD HL,5 / LD (B),HL" needs the second load no more
+    let mut hl: Option<String> = None;
+    let mut i = 0;
+    while i < out.len() {
+        let Some(t) = ins(&out[i]) else {
+            hl = None; // a label: reached from elsewhere too
+            i += 1;
+            continue;
+        };
+        if let Some(x) = t.strip_prefix("LD HL,") {
+            if hl.as_deref() == Some(x) {
+                out.remove(i);
+                continue;
+            }
+            hl = Some(x.to_string());
+        } else if let Some(v) = t.strip_prefix("LD (").and_then(|v| v.strip_suffix("),HL")) {
+            // HL is now also what V holds; a load from memory HL came from may differ now
+            if hl.as_deref().is_some_and(|h| h.starts_with('(')) && hl.as_deref() != Some(&format!("({})", v)) {
+                hl = None;
+            }
+            if hl.is_none() {
+                hl = Some(format!("({})", v));
+            }
+        } else {
+            hl = None;
+        }
+        i += 1;
     }
 }
 
@@ -116,7 +289,14 @@ impl Gen {
         self.jumps.push((l.to_string(), self.line));
     }
 
-    pub fn program(mut self, stmts: &[(usize, Stmt)], name: &str) -> R<String> {
+    pub fn program(self, stmts: &[(usize, Stmt)], name: &str) -> R<String> {
+        self.program_for(stmts, name, false)
+    }
+
+    /// The program's assembly. For an upgrade image (`upgrade`) the name goes
+    /// after the image's marks and the code starts right after the runtime,
+    /// flowing around its fixed SAY block (FLOW), all below the trampoline.
+    pub fn program_for(mut self, stmts: &[(usize, Stmt)], name: &str, upgrade: bool) -> R<String> {
         // arrays first, so DIM can come anywhere
         for (line, s) in stmts {
             if let Stmt::Dim(v) = s {
@@ -151,9 +331,19 @@ impl Gen {
             }
         }
 
+        peephole(&mut self.out);
+        if self.out.iter().any(|l| l.contains("RT_COLLECT") || l.contains("RT_REFUND")) {
+            // have the coin relay charged whenever the handset is lifted
+            self.out.splice(1..1, ["        LD A,1".to_string(), "        LD (RT_COINUSE),A".to_string()]);
+        }
         let mut asm = String::new();
-        asm.push_str(&format!("; the program's name\n        ORG 0A4h\n        DB {}0\n\n", name.bytes().take(80).map(|b| format!("{},", b)).collect::<String>()));
-        asm.push_str(&format!("        ORG {:X}h\n", CODE_START));
+        if upgrade {
+            asm.push_str(&format!("; the program's name, after the upgrade image's marks\n        ORG 0C0h\n        DB {}0\n\n", name.bytes().take(60).map(|b| format!("{},", b)).collect::<String>()));
+            asm.push_str("        ORG RT_FREE\n        FLOW\n");
+        } else {
+            asm.push_str(&format!("; the program's name\n        ORG 0A4h\n        DB {}0\n\n", name.bytes().take(80).map(|b| format!("{},", b)).collect::<String>()));
+            asm.push_str(&format!("        ORG {:X}h\n", CODE_START));
+        }
         for l in &self.out {
             asm.push_str(l);
             asm.push('\n');
@@ -185,8 +375,9 @@ impl Gen {
         for t in 0..self.temps {
             place(format!("T_{}", t), STR_SIZE, &mut asm);
         }
-        if at > RAM_END {
-            return Err(format!("the variables need {} bytes of RAM; there are {} (make arrays smaller)", at - RAM_START, RAM_END - RAM_START));
+        let end = if upgrade { RAM_END_UPGRADE } else { RAM_END };
+        if at > end {
+            return Err(format!("the variables need {} bytes of RAM; there are {} (make arrays smaller)", at - RAM_START, end - RAM_START));
         }
         Ok(asm)
     }
@@ -428,6 +619,7 @@ impl Gen {
             Stmt::Collect => self.e("CALL RT_COLLECT"),
             Stmt::Refund => self.e("CALL RT_REFUND"),
             Stmt::ClearKeys => self.e("CALL RT_CLEARKEYS"),
+            Stmt::Sleep => self.e("CALL RT_SLEEP"),
             Stmt::Answer => self.e("CALL RT_ANSWER"),
             Stmt::HangUp => self.e("CALL RT_HANGUP"),
             Stmt::ModemOut(e) => {
@@ -439,28 +631,19 @@ impl Gen {
             }
             Stmt::NvPoke(a, v) => {
                 self.int(a, 0)?;
-                self.e("PUSH HL");
-                self.int(v, 0)?;
-                self.e("EX DE,HL");
-                self.e("POP HL");
+                self.load_de(v, 0)?;
                 self.e("CALL RT_NVPOKE");
             }
             Stmt::Out(p, v) => {
                 self.int(p, 0)?;
-                self.e("PUSH HL");
-                self.int(v, 0)?;
-                self.e("EX DE,HL");
-                self.e("POP HL");
+                self.load_de(v, 0)?;
                 self.e("LD C,L");
                 self.e("LD B,0");
                 self.e("OUT (C),E");
             }
             Stmt::Poke(a, v) => {
                 self.int(a, 0)?;
-                self.e("PUSH HL");
-                self.int(v, 0)?;
-                self.e("EX DE,HL");
-                self.e("POP HL");
+                self.load_de(v, 0)?;
                 self.e("LD (HL),E");
             }
         }
@@ -497,10 +680,7 @@ impl Gen {
                     return self.err("arrays hold numbers only");
                 }
                 self.elem_addr(n, i)?;
-                self.e("PUSH HL");
-                self.int(e, 0)?;
-                self.e("EX DE,HL");
-                self.e("POP HL");
+                self.load_de(e, 0)?;
                 self.e("LD (HL),E");
                 self.e("INC HL");
                 self.e("LD (HL),D");
@@ -516,6 +696,14 @@ impl Gen {
         if is_str(i) {
             return self.err("an array index must be a number");
         }
+        if let Some(k) = fold(i) {
+            let k = k & 0xFFFF;
+            if k < size {
+                // a fixed element: its address is known now
+                self.e(format!("LD HL,A_{}+{}", n, k * 2));
+                return Ok(());
+            }
+        }
         self.int(i, 0)?;
         self.e(format!("LD DE,A_{}", n));
         self.e(format!("LD BC,{}", size));
@@ -528,11 +716,7 @@ impl Gen {
         if is_str(c) {
             return self.err("a condition must be a number or comparison (compare text with = or <>)");
         }
-        self.int(c, 0)?;
-        self.e("LD A,H");
-        self.e("OR L");
-        self.e(format!("JP Z,{}", to));
-        Ok(())
+        self.branch(c, to, false)
     }
 
     /// Jump to `to` when the condition is true.
@@ -540,17 +724,108 @@ impl Gen {
         if is_str(c) {
             return self.err("a condition must be a number or comparison");
         }
+        self.branch(c, to, true)
+    }
+
+    /// Jump to `to` when the condition is `when` (true: not zero). A
+    /// comparison sets the flags and jumps on them, without making its
+    /// -1 / 0 first; AND and OR of comparisons stop as soon as the answer is
+    /// known, when what they would skip has no side effects (KEY, COIN...).
+    fn branch(&mut self, c: &Expr, to: &str, when: bool) -> R<()> {
+        if let Some(v) = fold(c) {
+            if (v != 0) == when {
+                self.e(format!("JP {}", to));
+            }
+            return Ok(());
+        }
+        match c {
+            Expr::Not(x) if boolean(x) => return self.branch(x, to, !when),
+            Expr::Bin("AND", l, r) if boolean(l) && boolean(r) && pure(r) => {
+                if when {
+                    let skip = self.fresh();
+                    self.branch(l, &skip, false)?;
+                    self.branch(r, to, true)?;
+                    self.label(&skip);
+                } else {
+                    self.branch(l, to, false)?;
+                    self.branch(r, to, false)?;
+                }
+                return Ok(());
+            }
+            Expr::Bin("OR", l, r) if boolean(l) && boolean(r) && pure(r) => {
+                if when {
+                    self.branch(l, to, true)?;
+                    self.branch(r, to, true)?;
+                } else {
+                    let ok = self.fresh();
+                    self.branch(l, &ok, true)?;
+                    self.branch(r, to, false)?;
+                    self.label(&ok);
+                }
+                return Ok(());
+            }
+            Expr::Bin(op, l, r) if matches!(*op, "=" | "<>" | "<" | ">" | "<=" | ">=") && !is_str(l) && !is_str(r) => {
+                self.int(l, 0)?;
+                let zero = fold(r) == Some(0);
+                // the flag that says the comparison holds
+                let holds = if zero && matches!(*op, "=" | "<>") {
+                    self.e("LD A,H");
+                    self.e("OR L");
+                    if *op == "=" { "Z" } else { "NZ" }
+                } else if zero && matches!(*op, "<" | ">=") {
+                    self.e("BIT 7,H");
+                    if *op == "<" { "NZ" } else { "Z" }
+                } else {
+                    self.load_de(r, 0)?;
+                    match *op {
+                        "=" | "<>" => {
+                            self.e("OR A");
+                            self.e("SBC HL,DE");
+                            if *op == "=" { "Z" } else { "NZ" }
+                        }
+                        _ => {
+                            // C when HL < DE (signed); > and <= swap the sides
+                            if matches!(*op, ">" | "<=") {
+                                self.e("EX DE,HL");
+                            }
+                            self.e("CALL RT_SCMP");
+                            if matches!(*op, "<" | ">") { "C" } else { "NC" }
+                        }
+                    }
+                };
+                let flag = if when { holds.to_string() } else { invert(holds).to_string() };
+                self.e(format!("JP {},{}", flag, to));
+                return Ok(());
+            }
+            _ => {}
+        }
         self.int(c, 0)?;
         self.e("LD A,H");
         self.e("OR L");
-        self.e(format!("JP NZ,{}", to));
+        self.e(format!("JP {},{}", if when { "NZ" } else { "Z" }, to));
+        Ok(())
+    }
+
+    /// The right-hand side into DE, HL kept.
+    fn load_de(&mut self, r: &Expr, d: usize) -> R<()> {
+        match self.simple_de(r) {
+            Some(s) => self.e(s),
+            None => {
+                self.e("PUSH HL");
+                self.int(r, d)?;
+                self.e("EX DE,HL");
+                self.e("POP HL");
+            }
+        }
         Ok(())
     }
 
     /// Load DE with a simple value without touching HL.
     fn simple_de(&mut self, e: &Expr) -> Option<String> {
+        if let Some(v) = fold(e) {
+            return Some(format!("LD DE,{}", v & 0xFFFF));
+        }
         match e {
-            Expr::Num(n) => Some(format!("LD DE,{}", n & 0xFFFF)),
             Expr::Var(v) => Some(format!("LD DE,({})", self.var(v))),
             _ => None,
         }
@@ -609,15 +884,43 @@ impl Gen {
                     }
                     return Ok(());
                 }
+                if let Some(v) = fold(e) {
+                    // all constant: worked out here
+                    self.e(format!("LD HL,{}", v & 0xFFFF));
+                    return Ok(());
+                }
                 self.int(l, d)?;
-                match self.simple_de(r) {
-                    Some(s) => self.e(s),
-                    None => {
-                        self.e("PUSH HL");
-                        self.int(r, d)?;
-                        self.e("EX DE,HL");
-                        self.e("POP HL");
+                // a small constant on the right: shorter forms
+                let k = fold(r);
+                match (*op, k) {
+                    ("+", Some(n @ 1..=3)) | ("-", Some(n @ -3..=-1)) => {
+                        for _ in 0..n.abs() {
+                            self.e("INC HL");
+                        }
+                        return Ok(());
                     }
+                    ("-", Some(n @ 1..=3)) | ("+", Some(n @ -3..=-1)) => {
+                        for _ in 0..n.abs() {
+                            self.e("DEC HL");
+                        }
+                        return Ok(());
+                    }
+                    ("+" | "-", Some(0)) | ("*", Some(1)) => return Ok(()),
+                    ("*", Some(n)) if [2, 4, 8, 16, 32].contains(&n) => {
+                        for _ in 0..(n as u32).trailing_zeros() {
+                            self.e("ADD HL,HL");
+                        }
+                        return Ok(());
+                    }
+                    ("*", Some(256)) => {
+                        self.e("LD H,L");
+                        self.e("LD L,0");
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                if !(matches!(*op, "AND" | "OR" | "XOR") && k.is_some()) {
+                    self.load_de(r, d)?;
                 }
                 match *op {
                     "+" => self.e("ADD HL,DE"),
@@ -634,6 +937,22 @@ impl Gen {
                     ">" => self.e("CALL RT_GT"),
                     "<=" => self.e("CALL RT_LE"),
                     ">=" => self.e("CALL RT_GE"),
+                    "AND" | "OR" | "XOR" if k.is_some() => {
+                        // with a constant: byte by byte, the bytes that can't change left alone
+                        let k = k.unwrap_or(0) & 0xFFFF;
+                        for (a, b) in [("L", k & 0xFF), ("H", k >> 8)] {
+                            match (*op, b) {
+                                ("AND", 0xFF) | ("OR" | "XOR", 0) => {}
+                                ("AND", 0) => self.e(format!("LD {},0", a)),
+                                ("OR", 0xFF) => self.e(format!("LD {},0FFh", a)),
+                                _ => {
+                                    self.e(format!("LD A,{}", a));
+                                    self.e(format!("{} {}", op, b));
+                                    self.e(format!("LD {},A", a));
+                                }
+                            }
+                        }
+                    }
                     "AND" | "OR" | "XOR" => {
                         for (a, b) in [("L", "E"), ("H", "D")] {
                             self.e(format!("LD A,{}", a));
@@ -710,6 +1029,13 @@ impl Gen {
     }
 
     fn elem(&mut self, n: &str, i: &Expr) -> R<()> {
+        if let (Some(k), Some(&size)) = (fold(i), self.arrays.get(n)) {
+            let k = k & 0xFFFF;
+            if k < size {
+                self.e(format!("LD HL,(A_{}+{})", n, k * 2));
+                return Ok(());
+            }
+        }
         self.elem_addr(n, i)?;
         self.e("LD A,(HL)");
         self.e("INC HL");
@@ -731,8 +1057,9 @@ impl Gen {
             }
             _ => {
                 let t = self.temp(d);
-                self.set_dest(&t);
+                // HL isn't kept here, so no need to save it
                 self.e(format!("LD HL,{}", t));
+                self.e("LD (RT_SDEST),HL");
                 self.e("LD (HL),0");
                 self.append(e, d)?;
                 self.e(format!("LD HL,{}", t));

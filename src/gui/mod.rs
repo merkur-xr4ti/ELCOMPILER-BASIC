@@ -32,6 +32,9 @@ const ID_COMPILE: u16 = 20;
 const ID_LISTING: u16 = 21;
 const ID_ROM_CHOOSE: u16 = 22;
 const ID_ROM_EDIT: u16 = 23;
+const ID_V94: u16 = 24;
+const ID_STOCK: u16 = 25;
+const ID_NO_STOCK: u16 = 26;
 const ID_ABOUT: u16 = 30;
 const ID_EDITOR: u16 = 100;
 const ID_OUTPUT: u16 = 101;
@@ -62,6 +65,8 @@ struct App {
     rom_choose: HWND,
     /// The person picked the ROM file themselves (else it goes next to the .bas).
     rom_chosen: bool,
+    /// The stock PCM 05.04.04 dump whose start-up code compiled ROMs begin with.
+    stock: Option<PathBuf>,
     /// ITextDocument of the editor, for freezing and undo-free colouring.
     tom: usize,
     path: Option<PathBuf>,
@@ -346,6 +351,55 @@ unsafe fn may_discard() -> bool {
     }
 }
 
+/// Where the window remembers the stock ROM: %APPDATA%\ELCOMPILER\stock-rom.txt.
+fn stock_setting_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("ELCOMPILER").join("stock-rom.txt"))
+}
+
+fn load_stock_setting() -> Option<PathBuf> {
+    let f = stock_setting_file()?;
+    let s = std::fs::read_to_string(f).ok()?;
+    let p = PathBuf::from(s.trim());
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn save_stock_setting(p: Option<&Path>) {
+    if let Some(f) = stock_setting_file() {
+        match p {
+            Some(p) => {
+                if let Some(d) = f.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = std::fs::write(&f, p.to_string_lossy().as_bytes());
+            }
+            None => {
+                let _ = std::fs::remove_file(&f);
+            }
+        }
+    }
+}
+
+/// Pick the stock PCM 05.04.04 dump whose start-up code ROMs begin with.
+unsafe fn choose_stock() {
+    let (main, current) = app(|a| (a.main, a.stock.clone()));
+    let dir = current.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+    let Some(p) = file_dialog(main, false, &[("Program ROM dumps (*.bin)", "*.bin"), ("All files (*.*)", "*.*")], "bin", None, dir.as_deref()) else {
+        return;
+    };
+    match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| crate::stock_start_check(&b)) {
+        Ok(()) => {
+            save_stock_setting(Some(&p));
+            say(&format!("Compiled ROMs now start with the stock firmware's own start-up code, copied from {} when you compile. (Build menu: ELCOMPILER's own start-up to go back.)", p.display()));
+            app(|a| a.stock = Some(p));
+        }
+        Err(e) => say(&format!("{}: {}", p.display(), e)),
+    }
+}
+
 unsafe fn choose_rom() {
     let (main, edit, path) = app(|a| (a.main, a.rom_edit, a.path.clone()));
     let current = window_text(edit);
@@ -366,6 +420,44 @@ unsafe fn choose_rom() {
 
 // ---- compiling ----
 
+/// Make a PNM program file (.V94) next to the program: the program as an
+/// upgrade image the stock PCM 05.04.04 EPROM runs in place of its lower half.
+unsafe fn compile_v94() {
+    show_tab(TAB_COMPILE);
+    if !save(None) {
+        say("Save the program first: the update file is named after it.");
+        return;
+    }
+    let (edit, path) = app(|a| (a.edit, a.path.clone().unwrap()));
+    let text = text16(edit, false);
+    let src = String::from_utf16_lossy(&text).replace('\r', "\n");
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "PROGRAM".into());
+    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let made = crate::compile_upgrade(&src, &name).and_then(|(image, asm, _, free)| crate::v94_file(&image).map(|f| (image, f, free, crate::upgrade_warning(&asm))));
+    match made {
+        Ok((image, v94, free, warning)) => {
+            let out = path.with_extension("v94");
+            let img = path.with_extension("upgrade.bin");
+            for (p, b) in [(&out, &v94), (&img, &image)] {
+                if let Err(e) = std::fs::write(p, b) {
+                    say(&format!("Made the update for {}, but can't write {}: {}", file, p.display(), e));
+                    return;
+                }
+            }
+            say(&format!(
+                "Made the update file for {}: {} ({} bytes), with {} bytes of the 32 KB image still free.\nThe image itself: {}\nSend the .V94 with PNM Plus or the Payphone Network Manager (Download Program) to a phone running the stock PCM 05.04.04 EPROM. It runs the program after it starts again; holding the program button while it starts goes back to the stock firmware.\n{}",
+                file,
+                out.display(),
+                v94.len(),
+                free,
+                img.display(),
+                warning.unwrap_or("To change the program later, call the phone and send it another update the same way.")
+            ));
+        }
+        Err(e) => say(&format!("{}: {}", file, e)),
+    }
+}
+
 unsafe fn compile() {
     show_tab(TAB_COMPILE);
     if !save(None) {
@@ -379,7 +471,15 @@ unsafe fn compile() {
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let chosen = window_text(rom_edit);
     let bin = if chosen.trim().is_empty() { path.with_extension("bin") } else { PathBuf::from(chosen.trim()) };
-    match crate::compile(&src, &name) {
+    let stock = app(|a| a.stock.clone());
+    let made = match &stock {
+        Some(s) => match std::fs::read(s) {
+            Ok(b) => crate::compile_stock_start(&src, &name, &b),
+            Err(e) => Err(format!("can't read the stock ROM {}: {}", s.display(), e)),
+        },
+        None => crate::compile(&src, &name),
+    };
+    match made {
         Ok((image, _asm, list, code)) => {
             if let Err(e) = std::fs::write(&bin, &image) {
                 say(&format!("Compiled {}, but can't write {}: {}", file, bin.display(), e));
@@ -392,6 +492,9 @@ unsafe fn compile() {
                     Ok(()) => msg += &format!("Listing written to {}\n", lst.display()),
                     Err(e) => msg += &format!("Can't write {}: {}\n", lst.display(), e),
                 }
+            }
+            if let Some(s) = &stock {
+                msg += &format!("It starts with the stock firmware's start-up code from {}.\n", s.display());
             }
             msg += "Put the ROM in the emulator's rom folder, or open it from its FW ROM tab.";
             say(&msg);
@@ -543,6 +646,13 @@ unsafe fn command(id: u16) {
             return;
         }
         ID_COMPILE => compile(),
+        ID_V94 => compile_v94(),
+        ID_STOCK => choose_stock(),
+        ID_NO_STOCK => {
+            app(|a| a.stock = None);
+            save_stock_setting(None);
+            say("Compiled ROMs start with ELCOMPILER's own start-up (the stock firmware's steps, written out).");
+        }
         ID_ROM_CHOOSE => choose_rom(),
         ID_LISTING => return,
         ID_ABOUT => {
@@ -728,6 +838,10 @@ pub fn run(file: Option<PathBuf>) {
         add(edit_m, ID_SELECT_ALL, "Select &All\tCtrl+A");
         let build = CreatePopupMenu();
         add(build, ID_COMPILE, "&Compile\tF5");
+        add(build, ID_V94, "Make an &update file (.V94)");
+        add(build, 0, "");
+        add(build, ID_STOCK, "Start ROMs with the &stock firmware's start-up...");
+        add(build, ID_NO_STOCK, "Start ROMs with ELCOMPILER's own start-up");
         add(build, ID_ROM_CHOOSE, "Choose where the &ROM goes...");
         let voice_m = voice_tab::menu();
         let help = CreatePopupMenu();
@@ -743,6 +857,7 @@ pub fn run(file: Option<PathBuf>) {
         let mono_font = CreateFontW(-(10 * dpi / 72), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w("Consolas").as_ptr());
         app(|a| {
             a.main = main;
+            a.stock = load_stock_setting();
             a.ui_font = ui_font;
         });
 
@@ -756,7 +871,7 @@ pub fn run(file: Option<PathBuf>) {
 
         // the Compile tab
         let mut buttons = Vec::new();
-        for (id, text, bw) in [(ID_NEW, "New", 70), (ID_OPEN, "Open...", 80), (ID_SAVE, "Save", 70), (ID_SAVE_AS, "Save As...", 90), (ID_COMPILE, "Compile (F5)", 110)] {
+        for (id, text, bw) in [(ID_NEW, "New", 70), (ID_OPEN, "Open...", 80), (ID_SAVE, "Save", 70), (ID_SAVE_AS, "Save As...", 90), (ID_COMPILE, "Compile (F5)", 110), (ID_V94, "Make update (.V94)", 140)] {
             buttons.push((child(0, "BUTTON", text, WS_TABSTOP, id), bw));
         }
         let listing = child(0, "BUTTON", "Also write the listing (.lst)", WS_TABSTOP | BS_AUTOCHECKBOX, ID_LISTING);

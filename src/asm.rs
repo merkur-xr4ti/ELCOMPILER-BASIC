@@ -42,6 +42,8 @@ struct Asm {
     line: usize,
     emitted: usize,
     list: Vec<(usize, u32, usize, String)>, // (line, address, byte count, source)
+    /// After FLOW: lines move past bytes already placed.
+    flow: bool,
 }
 
 const ROM: usize = 0x10000;
@@ -56,15 +58,74 @@ pub fn assemble(src: &str) -> Result<Output, String> {
         line: 0,
         emitted: 0,
         list: Vec::new(),
+        flow: false,
     };
     let lines: Vec<&str> = src.lines().collect();
     for (i, raw) in lines.iter().enumerate() {
         a.line = i + 1;
-        let start = a.pc;
-        let before = a.written();
-        a.do_line(raw).map_err(|e| format!("assembler line {}: {} ({})", i + 1, e, raw.trim()))?;
-        let n = a.written() - before;
-        a.list.push((i + 1, start, n, raw.to_string()));
+        if strip_comment(raw).trim().eq_ignore_ascii_case("FLOW") {
+            // from here on, code and data flow around bytes already placed
+            // (an upgrade image's fixed runtime blocks): an instruction that
+            // would run into them is moved past them with a JP in front
+            a.flow = true;
+            a.list.push((i + 1, a.pc, 0, raw.to_string()));
+            continue;
+        }
+        loop {
+            let start = a.pc;
+            let before = a.written();
+            let nfix = a.fixups.len();
+            let res = a.do_line(raw);
+            let n = a.written() - before;
+            if a.flow {
+                let code = is_code_line(raw);
+                let clash = match &res {
+                    Err(e) => e.contains("already used") || e.contains("past the end"),
+                    // keep room for a JP after every instruction
+                    Ok(()) => code && n > 0 && (a.pc as usize..(a.pc as usize + 3).min(ROM)).any(|x| a.used[x]),
+                };
+                if clash {
+                    // take the line back, then step over the bytes in the way
+                    for x in start as usize..(start as usize + n).min(ROM) {
+                        a.used[x] = false;
+                        a.image[x] = 0xFF;
+                    }
+                    a.fixups.truncate(nfix);
+                    a.emitted = before;
+                    a.pc = start;
+                    if let Some(l) = line_label(raw) {
+                        a.syms.remove(&l);
+                    }
+                    let u = (start as usize..ROM).find(|&x| a.used[x]).unwrap_or(ROM);
+                    let past = (u..ROM).find(|&x| !a.used[x]).unwrap_or(ROM);
+                    if u >= ROM || past >= ROM {
+                        return Err(format!("assembler line {}: no room left ({})", i + 1, raw.trim()));
+                    }
+                    if code {
+                        if start as usize + 3 > u {
+                            return Err(format!("assembler line {}: no room for a jump before {:04X}", i + 1, u));
+                        }
+                        a.instruction("JP", &[format!("{}", past)]).map_err(|e| format!("assembler line {}: {}", i + 1, e))?;
+                        a.list.push((i + 1, start, 3, format!("        JP {:04X}h          ; over the runtime at {:04X}", past, u)));
+                    }
+                    a.pc = past as u32;
+                    continue;
+                }
+            }
+            res.map_err(|e| format!("assembler line {}: {} ({})", i + 1, e, raw.trim()))?;
+            if n > 0 && is_code_line(raw) {
+                let bytes: Vec<u8> = (start as usize..(start as usize + n).min(ROM)).map(|x| a.image[x]).collect();
+                if !z180_has(&bytes) {
+                    return Err(format!(
+                        "assembler line {}: the Z180 doesn't have this instruction (it would stop with a TRAP): {}",
+                        i + 1,
+                        raw.trim()
+                    ));
+                }
+            }
+            a.list.push((i + 1, start, n, raw.to_string()));
+            break;
+        }
     }
     let fixups = std::mem::take(&mut a.fixups);
     for f in fixups {
@@ -110,6 +171,65 @@ pub fn assemble(src: &str) -> Result<Output, String> {
         }
     }
     Ok(Output { image: a.image, used: a.used, listing })
+}
+
+/// Whether the Z180 has this instruction (its bytes, as assembled). A Z80
+/// runs undocumented forms the Z180 stops on with a TRAP: the IXH/IXL/IYH/IYL
+/// registers, SLL, `DD CB d op` forms that also copy into a register, and the
+/// duplicate ED codes. The lists are the documented Z180 set, checked against
+/// the z180emu core's tables (z180ed.c, z180dd.c, z180cb.c, z180xy.c) less the
+/// undocumented forms it also runs, which the Elcotel emulator traps on as
+/// the chip does.
+pub fn z180_has(b: &[u8]) -> bool {
+    const ED: &[u8] = &[
+        0x00, 0x01, 0x04, 0x08, 0x09, 0x0C, 0x10, 0x11, 0x14, 0x18, 0x19, 0x1C, 0x20, 0x21, 0x24, 0x28, 0x29, 0x2C, 0x34, 0x38, 0x39, 0x3C,
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x56, 0x57, 0x58,
+        0x59, 0x5A, 0x5B, 0x5C, 0x5E, 0x5F, 0x60, 0x61, 0x62, 0x63, 0x64, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6F, 0x72, 0x73, 0x74, 0x76,
+        0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x83, 0x8B, 0x93, 0x9B, 0xA0, 0xA1, 0xA2, 0xA3, 0xA8, 0xA9, 0xAA, 0xAB, 0xB0, 0xB1, 0xB2, 0xB3, 0xB8,
+        0xB9, 0xBA, 0xBB,
+    ];
+    const XY: &[u8] = &[
+        0x09, 0x19, 0x21, 0x22, 0x23, 0x29, 0x2A, 0x2B, 0x34, 0x35, 0x36, 0x39, 0x46, 0x4E, 0x56, 0x5E, 0x66, 0x6E, 0x70, 0x71, 0x72, 0x73,
+        0x74, 0x75, 0x77, 0x7E, 0x86, 0x8E, 0x96, 0x9E, 0xA6, 0xAE, 0xB6, 0xBE, 0xCB, 0xE1, 0xE3, 0xE5, 0xE9, 0xF9,
+    ];
+    match b {
+        [] => true,
+        [0xCB, op, ..] => !(0x30..=0x37).contains(op),
+        [0xED, op, ..] => ED.contains(op),
+        [0xDD | 0xFD, 0xCB, _, op, ..] => op & 7 == 6 && *op != 0x36,
+        [0xDD | 0xFD, op, ..] => XY.contains(op),
+        [0xCB] | [0xED] | [0xDD] | [0xFD] => false,
+        _ => true,
+    }
+}
+
+/// The label a line defines (`NAME:` at its start), in capitals.
+fn line_label(raw: &str) -> Option<String> {
+    let s = strip_comment(raw).trim().to_string();
+    let i = s.find(':')?;
+    let name = s[..i].trim();
+    if is_name(name) && !s[..i].contains(char::is_whitespace) {
+        Some(name.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Whether a line is an instruction (not data, ORG or EQU), so it may be
+/// run into from the line before.
+fn is_code_line(raw: &str) -> bool {
+    let mut s = strip_comment(raw).trim().to_string();
+    if let Some(l) = line_label(raw) {
+        let i = s.find(':').unwrap_or(0);
+        let _ = l;
+        s = s[i + 1..].trim().to_string();
+    }
+    let mn = s.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+    if mn.is_empty() {
+        return false;
+    }
+    let second = s.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
+    !(matches!(mn.as_str(), "DB" | "DW" | "DS" | "ORG") || second == "EQU")
 }
 
 /// Text with the parts outside quotes in capitals.
@@ -689,9 +809,118 @@ mod tests {
         assert_eq!(bytes("V EQU W+2\nW EQU 10h\n LD A,(V)"), vec![0x3A, 0x12, 0x00]);
     }
 
+    /// One instruction from SDCC's tz80.asm (ASxxxx syntax) in this
+    /// assembler's Zilog syntax: no `#` before numbers, `d(ix)` as `(IX+d)`,
+    /// `.` (here) as 0 (each line is assembled at 0), and the accumulator
+    /// written where Zilog writes it (ADD/ADC/SBC A,x; SUB/AND/OR/XOR/CP x).
+    fn from_sdas(ins: &str) -> String {
+        let ins = ins.replace('#', "");
+        // "jr1: jr C,jr2+0x10": the label is this line, jr2 the next one (at 2)
+        let ins = match ins.split_once(':') {
+            Some((l, r)) if l.trim().starts_with("jr") => r.to_string(),
+            _ => ins,
+        };
+        let ins = (1..=9).fold(ins, |s, k| s.replace(&format!("jr{}+", k), "2+"));
+        let ins = ins.trim();
+        let (mn, rest) = match ins.find(char::is_whitespace) {
+            Some(i) => (ins[..i].to_ascii_lowercase(), ins[i..].trim().to_string()),
+            None => (ins.to_ascii_lowercase(), String::new()),
+        };
+        let mut ops: Vec<String> = if rest.is_empty() { Vec::new() } else { rest.split(',').map(|o| o.trim().to_string()).collect() };
+        for o in ops.iter_mut() {
+            let lo = o.to_ascii_lowercase();
+            for r in ["(ix)", "(iy)"] {
+                if lo.ends_with(r) && lo.len() > 4 {
+                    *o = format!("({}+{})", &r[1..3], &o[..o.len() - 4]);
+                }
+            }
+            if o.starts_with('.') {
+                *o = format!("0{}", &o[1..]);
+            }
+        }
+        if ["add", "adc", "sbc"].contains(&mn.as_str()) && ops.len() == 1 {
+            ops.insert(0, "a".into());
+        }
+        if ["sub", "and", "or", "xor", "cp", "rl", "rlc", "rr", "rrc", "sla", "sra", "srl"].contains(&mn.as_str()) && ops.len() == 2 && ops[0].eq_ignore_ascii_case("a") {
+            ops.remove(0);
+        }
+        format!("{} {}", mn, ops.join(","))
+    }
+
+    /// Every Z80 and HD64180 (Z180) instruction in SDCC's own assembler test
+    /// (tests/tz80.asm, from SDCC's ASxxxx, GPL v3; used here unchanged, as
+    /// test data only) that this assembler takes must give exactly the bytes
+    /// the file lists. The ZX Spectrum Next section after `.zxn` isn't Z180.
     #[test]
-    fn runtime_assembles() {
+    fn sdcc_tz80_encodings() {
+        let file = include_str!("../tests/tz80.asm");
+        let (mut same, mut refused) = (0, Vec::new());
+        let mut wrong = Vec::new();
+        for (n, line) in file.lines().enumerate() {
+            let t = line.trim();
+            if t.starts_with(".zxn") {
+                break;
+            }
+            if t.is_empty() || t.starts_with(';') || t.starts_with('.') || t.contains('=') {
+                continue;
+            }
+            let Some((ins, comment)) = t.split_once(';') else { continue };
+            let want: Vec<u8> = comment.split_whitespace().take_while(|w| w.len() == 2).filter_map(|w| u8::from_str_radix(w, 16).ok()).collect();
+            if want.is_empty() {
+                continue;
+            }
+            let ours = from_sdas(ins);
+            let src = format!("OFFSET EQU 55h\nN EQU 20h\nNN EQU 0584h\n        ORG 0\n        {}\n", ours);
+            match assemble(&src) {
+                Ok(o) => {
+                    let got: Vec<u8> = (0..want.len().max(1) + 4).take_while(|&i| o.used[i]).map(|i| o.image[i]).collect();
+                    if got == want {
+                        same += 1;
+                    } else {
+                        wrong.push(format!("tz80.asm line {}: {} -> {:02X?}, the file says {:02X?}", n + 1, ours, got, want));
+                    }
+                }
+                Err(_) => refused.push(ours),
+            }
+        }
+        println!("tz80.asm: {} instructions give the listed bytes, {} not taken: {}", same, refused.len(), refused.join("; "));
+        assert!(wrong.is_empty(), "{} wrong encodings:\n{}", wrong.len(), wrong.join("\n"));
+        // the assembler takes the instructions the compiler and runtime use,
+        // not all of them; it must still take a good share of the file
+        assert!(same >= 560, "only {} of tz80.asm's instructions assembled ({} refused)", same, refused.len());
+        // and every HD64180 instruction the runtime uses is among them
+        for z in ["in0 a,(n)", "out0 (n),a", "mlt bc", "mlt de", "mlt hl"] {
+            assert!(!refused.contains(&from_sdas(z)), "{} refused", z);
+        }
+    }
+
+    /// RT_MUL's arithmetic (three MLT products, H*D dropped) gives the low 16
+    /// bits of every product, signed or not, and the runtime uses MLT for it.
+    #[test]
+    fn multiply_with_mlt() {
+        let mul = |a: u16, b: u16| -> u16 {
+            let (h, l, d, e) = ((a >> 8) as u8, a as u8, (b >> 8) as u8, b as u8);
+            let mid = ((h as u16 * e as u16) as u8).wrapping_add((l as u16 * d as u16) as u8);
+            let le = l as u16 * e as u16;
+            ((le >> 8) as u8).wrapping_add(mid) as u16 * 256 + (le & 0xFF)
+        };
+        let mut x: u32 = 12345;
+        for _ in 0..200_000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let (a, b) = ((x >> 16) as u16, (x >> 3) as u16);
+            assert_eq!(mul(a, b), a.wrapping_mul(b), "{} * {}", a as i16, b as i16);
+        }
+        for (a, b) in [(0u16, 0u16), (0xFFFF, 0xFFFF), (0x8000, 0xFFFF), (300, 300), (255, 255), (256, 256)] {
+            assert_eq!(mul(a, b), a.wrapping_mul(b));
+        }
         let src = format!("{}\nUSER_MAIN: JP RT_END\n", include_str!("runtime.asm"));
+        let at = src.find("RT_MUL:").unwrap();
+        let body = &src[at..at + 600];
+        assert!(body.contains("MLT BC") && body.contains("MLT HL"));
+    }
+
+    #[test]
+    fn runtime_assembles() {        let src = format!("{}\nUSER_MAIN: JP RT_END\n", include_str!("runtime.asm"));
         assemble(&src).unwrap();
     }
 }

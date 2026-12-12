@@ -11,6 +11,10 @@
 '                      14 nice work       15 better luck     16 goodbye
 '                      17 press 1, 2 or 3
 '   page 1 (SAY n, 1): 0-4 questions one to five, with their three choices
+'
+' As an update file (elcompiler examples\quiz.bas --v94) it runs on a phone with
+' the stock EPROM. SLEEP in the idle loop hands a ringing line to the stock
+' firmware, so you can still call the phone to send it another program.
 
 PRICE = 25
 QUESTIONS = 5
@@ -24,6 +28,7 @@ ANSWER(5) = 1               ' minutes in an hour: sixty
 Idle:
     CLEARKEYS
     DO WHILE ONHOOK
+        SLEEP               ' off until the handset is lifted; starts again from the top
     LOOP
     PRINT "OFF HOOK - QUIZ, "; PRICE; " CENTS"
     SAY 0                   ' welcome: please deposit 25 cents
