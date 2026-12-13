@@ -11,6 +11,9 @@ pub mod gui;
 pub mod highlight;
 pub mod voice;
 
+/// Where the program being compiled is: PROMPT's WAV files are found there.
+pub use codegen::set_source_folder;
+
 const RUNTIME: &str = include_str!("runtime.asm");
 
 /// Compile BASIC source into a ROM image, with the assembly and listing.
@@ -174,7 +177,7 @@ fn upgrade_runtime(version: &str) -> Result<String, String> {
 /// wait states, I = 0, IM 1, its memory map, the stack, the board latch) and
 /// its hardware set-up routine (3369-33A1: refresh, the serial ports'
 /// interrupts, the latches, IL 20h, ITC, the MSM6242 clock chip, ASCI1).
-/// They are copied from the person's own stock ROM when the program is
+/// They are copied from the user's own stock ROM when the program is
 /// compiled; none of the stock firmware is kept in this program.
 const STOCK_PARTS: [(usize, usize); 3] = [(0x0000, 0x0005), (0x2F3A, 0x2F65), (0x3369, 0x33A2)];
 
@@ -443,6 +446,7 @@ mod tests {
     #[test]
     fn examples_compile() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        super::set_source_folder(Some(dir.clone())); // their PROMPT recordings
         let mut n = 0;
         for f in std::fs::read_dir(dir).unwrap() {
             let p = f.unwrap().path();
@@ -667,11 +671,57 @@ mod tests {
             assert!(has(img, &[0x7D, 0xFE, 0x0A, 0x30]), "under 10 seconds apart");
             // every ring of the call: the wake is kept, so the next one 6 seconds on goes too
             assert!(has(img, &[0xE1, 0x22, 0x6A, 0xE0, 0xCD]), "handed to the ring handler, the chain kept");
-            // the inputs at each start are kept for check.bas's *1
+            // the inputs at each start are kept for a program to read with PEEK
             assert!(has(img, &[0xDB, 0x60, 0x21, 0x6E, 0xE0, 0xB6, 0x77]), "port 60 ORed in at the start");
         }
         // a hand-over notes the stock firmware's resume mark and ring count
         assert!(has(&upg, &[0x21, 0x00, 0xE0, 0xCD]) && has(&upg, &[0x21, 0x38, 0xF0, 0xCD]), "3E000 and 3F038 read");
+    }
+    #[test]
+    fn a_program_carries_its_own_prompts() {
+        // a half-second tone as the program's prompt 3, played with SAY 3, 2
+        let dir = std::env::temp_dir().join(format!("elcompiler-prompt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.2).sin() * 0.5).collect();
+        let wav = crate::voice::write_wav(&tone, 8000);
+        std::fs::write(dir.join("tone.wav"), &wav).unwrap();
+        let data = crate::voice::wav_to_prompt(&wav).unwrap();
+        let src = "PROMPT 3, \"tone.wav\"\nSAY 3, 2\n";
+        let find = |img: &[u8], b: &[u8]| img.windows(b.len()).position(|w| w == b);
+        super::set_source_folder(Some(dir.clone()));
+        for (img, bank, top) in [
+            (super::compile_upgrade(src, "T").unwrap().0, 2u16, 0x8000usize),
+            (super::compile(src, "T").unwrap().0, 0u16, 0xE000usize),
+        ] {
+            let at = find(&img, &data).expect("the sound is in the image");
+            assert!(at + data.len() <= top);
+            // the table: 3 empty entries, then prompt 3's start, length and bank
+            let mut entry = vec![0u8; 18];
+            for w in [at as u16, data.len() as u16, bank] {
+                entry.extend_from_slice(&w.to_le_bytes());
+            }
+            assert!(find(&img, &entry).is_some(), "prompt 3's table entry");
+        }
+        assert!(super::compile("PROMPT 3, \"none.wav\"\n", "T").unwrap_err().contains("line 1: PROMPT 3"));
+        assert!(super::compile("PROMPT 1, \"tone.wav\"\nPROMPT 1, \"tone.wav\"\n", "T").unwrap_err().contains("twice"));
+        super::set_source_folder(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn hour_and_minute_come_from_the_clock_chip() {
+        let has = |img: &[u8], b: &[u8]| img.windows(b.len()).any(|w| w == b);
+        let src = "PRINT HOUR; MINUTE\n";
+        let (rom, _, _, _) = compile(src, "T").unwrap();
+        let (upg, _, _, _) = super::compile_upgrade(src, "T").unwrap();
+        for img in [&rom[..0x8000], &upg[..]] {
+            assert!(has(img, &[0x0E, 0x84, 0x18]), "HOUR: the digits at 84h/85h");
+            assert!(has(img, &[0x0E, 0x82, 0x06, 0x00]), "MINUTE: the digits at 82h/83h");
+            // read until two reads agree
+            assert!(has(img, &[0x5F, 0xCD]) && has(img, &[0xBB, 0x20]), "read twice and compared");
+            // tens digit (3 bits) x 10 + units digit
+            assert!(has(img, &[0x0C, 0xED, 0x78, 0x0D, 0xE6, 0x07, 0x57, 0x87, 0x87, 0x82, 0x87, 0x57, 0xED, 0x78, 0xE6, 0x0F, 0x82, 0xC9]), "two BCD digits");
+        }
+        assert!(compile("HOUR = 3\n", "T").is_err(), "HOUR is a word of the language");
     }
     #[test]
     fn a_prompt_leaves_the_board_as_it_found_it() {
@@ -693,8 +743,25 @@ mod tests {
         let (upg, _, _, _) = super::compile_upgrade(src, "T").unwrap();
         for img in [&rom[..0x8000], &upg[..]] {
             assert!(has(img, &[0x3E, 0x01, 0x32, 0x1A, 0xE0, 0xDB, 0xB0, 0xC9]), "reading B0 takes the line, as stock at 2BFC");
-            assert!(has(img, &[0xAF, 0x32, 0x1A, 0xE0, 0xDB, 0xA8, 0xC9]), "reading A8 lets go of it, as stock at 2C09");
+            assert!(has(img, &[0xAF, 0x32, 0x1A, 0xE0, 0xDB, 0xA8, 0xE5, 0x2A, 0x00, 0xE0, 0x22, 0x76, 0xE0]), "reading A8 lets go of it, as stock at 2C09");
             assert!(has(img, &[0x3E, 0x05, 0x32, 0x1B, 0xE0, 0xC9]), "50 ms after the handset is lifted");
+        }
+    }
+
+    #[test]
+    fn a_dialled_call_connects_the_mouthpiece() {
+        let has = |img: &[u8], b: &[u8]| img.windows(b.len()).any(|w| w == b);
+        let src = "DO WHILE ONHOOK\nLOOP\nDIAL \"5551234\"\n";
+        let (rom, _, _, _) = compile(src, "T").unwrap();
+        let (upg, _, _, _) = super::compile_upgrade(src, "T").unwrap();
+        for img in [&rom[..0x8000], &upg[..]] {
+            // LD A,(RT_A0) / OR 0Bh / LD (RT_A0),A / OUT (A0h),A: earpiece and
+            // mouthpiece on the line, as stock 2C4C and 2C60 leave A0 in a call
+            assert!(has(img, &[0x3A, 0x12, 0xE0, 0xF6, 0x0B, 0x32, 0x12, 0xE0, 0xD3, 0xA0]));
+            // ... and port 60 bit 2, as its prompts leave it
+            assert!(has(img, &[0x3A, 0x09, 0xE0, 0xF6, 0x04, 0x32, 0x09, 0xE0, 0xD3, 0x60]));
+            // a key in a call doesn't take the earpiece off the line
+            assert!(has(img, &[0xCB, 0x4F, 0x20, 0x07, 0xE6, 0xF7, 0x32, 0x12, 0xE0, 0xD3, 0xA0]));
         }
     }
 
@@ -783,8 +850,8 @@ mod tests {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("elcotel.bas");
         let src = std::fs::read_to_string(p).unwrap();
         let (img, _, _, _) = super::compile_upgrade(&src, "ELCOTEL").unwrap_or_else(|e| panic!("{}", e));
-        // big enough to flow around the SAY block at 63A3
-        assert!(img[0x6500..0x7FEA].iter().any(|&b| b != 0));
+        // the SAY block at 63A3 stays where the stock layout has it, whether
+        // the program flows around it or ends before it
         let (rom, _, _, _) = super::compile("SAY 3\n", "T").unwrap();
         assert_eq!(&img[0x63A3..0x63B0], &rom[0x63A3..0x63B0]);
     }
@@ -806,6 +873,28 @@ mod tests {
     }
 
     #[test]
+    fn fixed_values_and_loops_take_the_short_forms() {
+        let src = "DIM V(3)\nBASE = &H1000\nLATE = 5\nPRINT BASE + 2\nFOR I = 1 TO 10\nPRINT I\nNEXT\n\
+                   FOR J = 9 TO 0 STEP -3\nPRINT J\nNEXT\nIF A$ = \"X\" THEN PRINT 1\nIF NOT Z THEN PRINT 2\n\
+                   IF IN(&H60) AND 8 THEN PRINT 3\nV(1) = 4\nLATE = 6\nPRINT LATE\n";
+        let (_, full, _, _) = compile(src, "T").unwrap();
+        let prog = full.split("; ---- the compiled program ----").nth(1).unwrap();
+        // BASE is set once, before anything jumps: BASE + 2 is worked out now
+        // and BASE needs no RAM; LATE is set twice, so it stays a variable
+        assert!(prog.contains("LD HL,4098") && !prog.contains("V_BASE"), "{}", prog);
+        assert!(prog.contains("V_LATE"), "{}", prog);
+        // fixed limits and steps: no stored step, no RT_FORCHK
+        assert!(!prog.contains("F_STEP") && !prog.contains("F_LIM") && !prog.contains("RT_FORCHK"), "{}", prog);
+        assert!(prog.contains("LD HL,10") && prog.contains("LD DE,65533"), "{}", prog);
+        // a text compared with a constant: straight into DE, jump on Z
+        assert!(prog.contains("CALL RT_SEQ\n        JP NZ,"), "{}", prog);
+        // NOT Z: one test of FFFFh; IN(&H60) AND 8: one bit
+        assert!(prog.contains("INC A") && prog.contains("BIT 3,L"), "{}", prog);
+        // V(1) = 4 is stored like a variable
+        assert!(prog.contains("LD (A_V+2),HL"), "{}", prog);
+    }
+
+    #[test]
     fn errors_name_the_line() {
         let e = compile("X = 1\nGOTO 50\n", "T").unwrap_err();
         assert!(e.contains("line 2") && e.contains("50"), "{}", e);
@@ -819,7 +908,9 @@ mod tests {
     fn quiz_voice_rom_has_the_quiz_prompts() {
         // examples/quiz.bas plays SAY 0-17 and SAY 0-4, 1 from examples/quiz-voice.bin
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-        let rom = crate::voice::VoiceRom::load(&std::fs::read(dir.join("quiz-voice.bin")).unwrap()).unwrap();
+        // (a copy without the quiz example has nothing to check)
+        let Ok(bytes) = std::fs::read(dir.join("quiz-voice.bin")) else { return };
+        let rom = crate::voice::VoiceRom::load(&bytes).unwrap();
         for (page, count) in [(0, 18), (1, 5)] {
             for n in 0..count {
                 let p = rom.pages[page].prompt(n).unwrap_or_else(|| panic!("no prompt {} on page {}", n, page));

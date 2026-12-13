@@ -913,14 +913,14 @@ mod tests {
         for (a, b) in [(0u16, 0u16), (0xFFFF, 0xFFFF), (0x8000, 0xFFFF), (300, 300), (255, 255), (256, 256)] {
             assert_eq!(mul(a, b), a.wrapping_mul(b));
         }
-        let src = format!("{}\nUSER_MAIN: JP RT_END\n", include_str!("runtime.asm"));
+        let src = format!("{}\nUSER_MAIN: JP RT_END\nRT_VCOUNT EQU 0\nRT_VTAB:\n", include_str!("runtime.asm"));
         let at = src.find("RT_MUL:").unwrap();
         let body = &src[at..at + 600];
         assert!(body.contains("MLT BC") && body.contains("MLT HL"));
     }
 
     #[test]
-    fn runtime_assembles() {        let src = format!("{}\nUSER_MAIN: JP RT_END\n", include_str!("runtime.asm"));
+    fn runtime_assembles() {        let src = format!("{}\nUSER_MAIN: JP RT_END\nRT_VCOUNT EQU 0\nRT_VTAB:\n", include_str!("runtime.asm"));
         assemble(&src).unwrap();
     }
 }

@@ -21,11 +21,11 @@ Elcotel Series 5 emulator, or burn it to a 27C512.
 Ready-built Windows programs are in `bin/`:
 
 ```
-bin\elcompiler.exe hello.bas                       -> hello.bin
-bin\elcompiler.exe hello.bas -o rom\hello.bin --list
+bin\elcompiler.exe examples\coinphone.bas         -> examples\coinphone.bin
+bin\elcompiler.exe examples\coinphone.bas -o rom\coinphone.bin --list
 ```
 
-`--list` also writes `hello.lst`, the generated assembly with addresses and
+`--list` also writes `coinphone.lst`, the generated assembly with addresses and
 bytes. You can also drag a `.bas` file onto `elcompiler.exe`. Started with
 nothing after it (double-clicked), `elcompiler.exe` opens the window;
 `bin\elcompiler-gui.exe` opens the same window without a console.
@@ -177,12 +177,17 @@ but 0 as true.
 | `COIN` | cents dropped since `COIN` was last read (nickel 5, dime 10, quarter 25) |
 | `CREDIT` | cents dropped since the last `COLLECT` or `REFUND` |
 | `COLLECT`, `REFUND` | pulse the coin relay: coins into the cash box, or back out the coin return. Both set `CREDIT` to 0. They work in a call and after the handset is hung up |
-| `SAY n` / `SAY n, 1` | play voice prompt `n` (0-127) from the voice ROM's first or second page, and wait until it ends. Hanging up stops it |
+| `CHARGE` | charge the coin relay now, staying on the line. A program with `COLLECT` or `REFUND` normally has it charged at every lift, as the stock firmware does (on the line, off for a second, on again: dial tone comes about 1.2 s after the lift, up to 6 s if the phone never signals the charge is done). A program with `CHARGE` skips that, so the handset gets the line at once, and charges when it says, for example after the first coin. `COLLECT` and `REFUND` still charge first if it hasn't been. Keys and coins are still counted while it charges |
+| `PROMPT n, "file.wav"` | carry a recording in the program itself as its own prompt `n` (0-127), played with `SAY n, 2`. The WAV file (any rate, mono or stereo, 8 to 32-bit) is found next to the program, made into the phone's voice format (2,400 bytes a second) and put into the ROM or the .v94 update, so it reaches the phone with the program and the phone's voice ROM stays as it is. Room: about 10 s of sound in a small program's update, less as the program grows (the compiler says how much of the image is still free). `PROMPT` lines can go anywhere; they take no time when the program runs |
+| `SAY n` / `SAY n, 1` / `SAY n, 2` | play voice prompt `n` (0-127) from the voice ROM's first or second page, or (`, 2`) one of the program's own `PROMPT`s, and wait until it ends. Hanging up stops it. `SAY n, page, t` plays at most `t` hundredths of a second of it, breaking off mid-word |
 | `DIAL N$` / `DIAL 911` | dial the digits (and `*`, `#`, `A`-`D`) as touch tones on the line; `,` waits a second. With the handset down it takes the line first and gives it two seconds for dial tone; `MODEMOFF` or `SLEEP` lets go again. In the emulator this places the internet call |
 | `ANSWERED` | true once the far end has answered (the line reversed polarity) |
 | `RINGING` | true while ring voltage is on the line |
 | `PROGBUTTON` | true while the program button is held |
 | `TICKS` | hundredths of a second since the start (wraps after 327 seconds; take differences) |
+| `COINTICKS` | `TICKS` when the last coin came in, even one dropped while a `SAY` was playing |
+| `HOUR` | the hour on the board's clock chip, 0-23 (PNM sets the clock at logon; the emulator starts it from the computer's clock) |
+| `MINUTE` | the minute on the clock chip, 0-59. If the turn of the hour matters, read `HOUR`, then `MINUTE`, then `HOUR` again, and read both again if the hour changed |
 
 ### The modem (data calls, remote programming)
 
@@ -211,29 +216,11 @@ but 0 as true.
 
 | File | What it does |
 |---|---|
-| `examples/hello.bas` | prints every key and coin, plays a prompt, refunds when you hang up |
 | `examples/coinphone.bas` | the example above |
-| `examples/payphone.bas` | a small coin phone: collects a number (7, 10 or 1 + 10 digits; one that stops short gets "please hang up and try again"), free 911 and toll-free (800, 888, 877, 866, 855, 844, 833), 25 cents for the rest, asked for in the phone's own voice every 10 seconds and given back after 30, dials it, and keeps the coins once the call is answered or has gone on for 30 seconds; a call hung up before then gets them back. `examples/payphone.v94` is its update file |
-| `examples/prompts.bas` | type a prompt number and `#` to hear it (`*` first for the second page) |
-| `examples/quiz.bas` | a 25-cent quiz: five spoken multiple choice questions, answered with 1, 2 or 3 on the keypad, then your score. Uses its own voice ROM, `examples/quiz-voice.bin` |
 | `examples/dial1234.bas` | an example firmware update: dial `*1234` and the phone says 6, 9, 4, 2, 0. `examples/dial1234.v94` is the update file, made with `--v94` |
-| `examples/check.bas` | dial1234 that also keeps count of what the board did: dial `*0` and it reads out how many times it started, took the handset as lifted, took the line, tried to switch off, stayed on when it tried, went straight back off, and handed a ring to the stock firmware, then sets them back to 0. `examples/check.v94` is its update file |
-| `examples/coins.bas` | a test of the keypad, the coin chute and the coin relay: every number key pressed is read out, every coin is read out in cents ("twenty-five cents", "ten cents", "five cents"), `#` gives the coins back (`REFUND`), `*` keeps them (`COLLECT`), and hanging up keeps the ones still waiting. `examples/coins.v94` is its update file |
+| `examples/codelock.bas` | a code lock with its own spoken prompts (`PROMPT`, from the WAV files in `examples/codelock-voice/`, made with Windows' built-in voice): "Please insert a quarter", "Enter your code", "Now insert a dime"; key 5465 between the coins and the phone says 3, 4, 3, 2 (with a pause between the numbers), "Code accepted" and gives the coins back. The coin relay is charged when the first coin goes in (`CHARGE`), not at the lift. A wrong code or coin, a coin or key out of turn, or 30 seconds with nothing gets "Invalid entry. Please hang up and try again." and the coins back; hanging up part way gives them back too. `examples/codelock.v94` is its update file |
+| `examples/polski.bas` | a coin phone at 50 cents a call that speaks Polish, from its own prompts in `examples/polski-voice/`: dial the number, then "Proszę wrzucić pięćdziesiąt centów" (asked again every 10 seconds, "Proszę wrzucić resztę należności" once part is in); paid, it says "Dziękuję, Pete" and dials. 911 and toll-free numbers are free; 30 seconds without paying, or a number that stops short, gets "Proszę odłożyć słuchawkę i spróbować ponownie" and the coins back. The coins are kept once the call is answered or 10 seconds after dialing. The recordings were made by `examples/polski-voice/make-voices.ps1` with an English voice given the Polish pronunciation (no Polish voice was installed); add Polski under Windows Settings → Time & language → Speech → Add voices, run the script again and compile again for a native voice. `examples/polski.v94` is its update file |
 | `examples/elcotel.bas` | the stock Elcotel firmware's call handling (PCM 05.04.04), its technician codes and its remote programming by PNM Plus, rewritten in BASIC: see [docs/elcotel.md](docs/elcotel.md) |
-
-### The quiz's voice ROM
-
-`examples/quiz-voice.bin` holds only the quiz's own recordings, made with
-Windows' speech voice: page 0 has the talking (welcome, right, wrong, the
-score) and page 1 the five questions. Choose it in the emulator's **Voice
-ROM** tab to hear the quiz. The WAV files are in `examples/quiz-voice`. To
-change the words, edit `examples/quiz-voice/record.ps1` and run it (or record
-your own WAVs under the same names), then rebuild the ROM:
-
-```
-powershell -ExecutionPolicy Bypass -File examples\quiz-voice\record.ps1
-cargo run --release --example quiz_voice
-```
 
 ## Reliability on a real phone
 
@@ -267,6 +254,34 @@ against the z180emu Z180 core's instruction tables:
   sums and bit operations over the edge values gives the same output as
   before. A number outside -32768..65535 is now refused everywhere (one
   inside a comparison used to slip through).
+- **Fixed values, leaner loops and tests.** A number variable set once, to a
+  constant, at the top of the program (before any label, jump, `IF` or loop)
+  and not read before that is used as the number itself, so `NVOPT + &H240`
+  is worked out while compiling and the variable needs no RAM. A `FOR` with a
+  fixed limit or step keeps them in the code (no stored step, no `RT_FORCHK`).
+  `X > 5` is tested as `X >= 6` (no swap), `X = 2` counts down to 0, `IF M AND
+  8` tests one bit, `IF NOT X` is one test of FFFFh, a text compared with a
+  constant or variable skips the stack and jumps on `RT_SEQ`'s flag, a fixed
+  array element is stored like a variable, and `AND` / `OR` / `XOR` / `NOT`
+  of two values and setting where text is built are shared routines. The
+  firmware rewrite's update went from 3,986 to 7,328 bytes free (its ROM
+  program from 25,232 to 21,865 bytes); a test program of loops up and down,
+  a loop that runs no times, a variable step, text compares, bit tests and
+  edge comparisons prints the right answers in the emulator, and the call,
+  hang-up and ring hand-over tests behave as before.
+- **The firmware rewrite's timing, measured against the original.** Run side
+  by side in the emulator, the rewrite now takes a number as complete when
+  the original does (5 s after the last key with a rate file, 6 s on a new
+  board, 4 or 5 s for `0` alone, and 1 and a toll-free number or 950 and four
+  digits at once), says "please deposit" at the original's times (9.7 s, then
+  every 10 s, and 2.9 s after a coin short of the price counted from when it
+  came in), and gives up 30 s after the first ask or 15 s after the last
+  coin, breaking off the prompt mid-word as the original does. Its prompts
+  now start within about a tenth of a second of the original's. For this,
+  `SAY` takes a most time to play and `COINTICKS` gives when the last coin
+  came in. Still different: the free-call dialing delay after "thank you",
+  the tone length when dialing (0.18 s against 0.19 s), and a few refusals'
+  exact pauses.
 - **Full speed from the first instructions.** Wait states (DCNTL 7Ch) and
   DRAM refresh off (RCR 00) come right after DI, as on the stock board. A
   board left at its reset values (3 memory waits, refresh on) runs at well
@@ -319,7 +334,7 @@ against the z180emu Z180 core's instruction tables:
   phone no longer resets over and over. It waits with the outputs at rest,
   reading port A0, until the handset has been lifted for 70 ms or the line
   rings for 0.2 seconds. Then it starts through the EPROM. Rebuild update files
-  made before this. `dial1234`, `payphone` and `quiz` use `SLEEP`. A program
+  made before this. `dial1234`, `codelock` and `polski` use `SLEEP`. A program
   without it runs at full power on hook, which a line-powered phone may not
   be able to feed.
 
@@ -344,7 +359,7 @@ against the z180emu Z180 core's instruction tables:
   lifts, the line taken, switch-offs tried, switch-offs that didn't take, starts
   that went straight back off, rings handed to the stock firmware), each up to
   255. The RAM clear at the start leaves E060-E06F alone, so they last while the
-  board is off; `PEEK` reads them and `examples/check.bas` speaks them. On a real
+  board is off; `PEEK` reads them, so a program can speak them. On a real
   phone that clicks after a code was dialled, they show whether the board is
   starting over and over or taking the line over and over.
 - **A voice prompt leaves the board as it found it.** A prompt switches on two
@@ -368,7 +383,7 @@ against the z180emu Z180 core's instruction tables:
   once and nothing more, the same as on a normal board, and calls are still
   handed over and answered.
 - **A ring is a change, not a level.** On a real phone the ring input moved
-  and stayed there after a code was dialled. `examples/check.bas` then counted
+  and stayed there after a code was dialled. a test program reading these counts then counted
   5 starts, no switch-offs and 5 rings handed over: each `SLEEP` took the moved
   level for a ring and handed the phone to the stock firmware, which started
   the program again, with a click each time. Now the input only counts as
@@ -384,7 +399,7 @@ against the z180emu Z180 core's instruction tables:
   6 seconds at rest for the next burst and hands the phone over 0.2 seconds
   into it.
 - **Two wakes close together are a ring.** On a real phone the program never
-  saw the ring input move: `examples/check.bas` counted 30 starts over two
+  saw the ring input move: the test program counted 30 starts over two
   calls, 26 of them straight back off, and no ring handed over. Each burst
   of ringing woke the board, though. So the board now keeps the time of each
   start with the handset down that the hourly clock didn't cause (seconds into
@@ -408,8 +423,8 @@ against the z180emu Z180 core's instruction tables:
   in 38.6 seconds.
   On the real phone a 30-second call then counted 25 starts, 22 rings handed
   over and no answer: every ring goes to the stock firmware now, several
-  times, and it still doesn't answer. To see why, `examples/check.bas` reads
-  out more with `*1`: how many hand-overs found the stock firmware's resume
+  times, and it still doesn't answer. To see why, the test program also read
+  out how many hand-overs found the stock firmware's resume
   mark (3E000 = C3, so it carries its ring count on), the most rings it had
   counted (3F038), the board's inputs at the starts (ORed and ANDed, to see
   whether the ring input is ever on at a start), and its answer settings
@@ -428,12 +443,60 @@ against the z180emu Z180 core's instruction tables:
   ticked), F196 (0Ah: it took a ring) and F0A3. The counts now take
   E060-E07F, and the RAM is cleared from E080.
 
+- **A dialled call connects the mouthpiece.** On a real phone the caller
+  heard the far end but couldn't be heard. The stock firmware's dialing
+  script switches the speech path on once the number is sent: port A0 bit 3
+  puts the line on the earpiece (its code 28h, 2C4C) and bits 0-1 put the
+  mouthpiece on the line (code 0Fh, 2C60), so A0 is 0Bh for the whole call,
+  and its prompts leave port 60 bit 2 on (A5h). The runtime left A0 at 01h
+  after `DIAL`, the keypad's setting. Now `DIAL` with the handset up ends with
+  A0 = 0Bh and port 60 = A5h. A key pressed in the call and a `SAY` in it keep
+  them, and hanging up puts both back at rest. Rebuild programs that `DIAL`
+  (such as `dial1234`, `polski` and `elcotel`). Seen in the emulator: A0 01h -> 0Bh and
+  port 60 A1h -> A5h as the last digit goes, both back to rest at the hang-up.
+  On the real phone the far end now hears the caller.
+- **Hanging up ends the call, also when coins are moved.** On the real phone a
+  call hung up with coins to give back went on until the far end hung up.
+  To move coins with the handset down, the relay is charged from the line, so
+  the phone lets go of the line, takes it again, works the relay and lets go.
+  The stock firmware takes it again 0.5 s after the hang-up (traced in the
+  emulator: A8 read at 104.35 s, B0 at 104.85 s), and the runtime did the same.
+  Many lines take a break that short for a hook flash and hold the call
+  instead of ending it. Now the phone stays off the line for 2 seconds first,
+  long enough for any line to end the call; the coins drop about 2.5 seconds
+  after the hang-up. Coins kept in the call (`COLLECT` with the handset up)
+  never let go of the line, so they don't need it.
+
 Still to know before a phone runs it for good: an earlier `dial1234.v94` with
 these outputs and `SLEEP` ran on a real phone, but the rest (the hand-over of
 calls, the coin relay, the latch at switch-off and the wait when the power stays on included) was only checked in the
 emulator. The runtime never writes the EEPROM, so the chip's
-page rules don't apply. The firmware rewrite (`elcotel.bas`) doesn't use
-`SLEEP` yet. Try a ROM on a spare EPROM before sending an update file.
+page rules don't apply. The firmware rewrite (`elcotel.bas`) uses `SLEEP`
+too (see below). Try a ROM on a spare EPROM before sending an update file.
+
+- **The firmware rewrite sleeps, and can be replaced by calling it.**
+  `elcotel.bas` used to stay at full power while hung up and answer every
+  call with its own modem, which can't take a new program: once sent as an
+  update, only the program button (and factory options) brought the stock
+  firmware back. Now it sleeps while the handset is down, as the original does
+  between calls. Every lift, ring or hourly wake-up starts it again from the
+  top, so it remembers in battery RAM (`NVSTATE`, 60F4-60F6) whether a start is
+  a wake-up. Only a real power-up gives back the escrow and checks the
+  memory, and the inactivity alarm's hour count and the handset alarm's count
+  carry over. It tells an update from a ROM by the Z180's CBR register (2Ah in
+  an update, 12h in a ROM). As an update, a ring goes to the stock firmware
+  like in the other examples, so PNM Plus can send rate files, options (the
+  two share them) and another program. Rate files sent that way stay with
+  the stock firmware: the rewrite prices calls by its own settings until one
+  is sent to it in a ROM. As a ROM it answers PNM itself, as before. The
+  update has about 4 KB of its 32 KB to spare. Seen in the emulator: as a
+  ROM, it goes to sleep 8 seconds after power-up and a lift wakes it. A paid
+  call has the mouthpiece connected, and the coins are kept 2 seconds after
+  the hang-up, then it sleeps again. As an update, a call ringing in went to
+  the stock firmware, which answered on the 5th ring, the factory setting.
+- **A hang-up's coins wait 2 seconds from letting go of the line**, not 2
+  seconds after the program's own pause, so the rewrite's stock-timed pauses
+  (0.75 and 0.95 s) don't add to it.
 ## Starting with the stock firmware's start-up
 
 With your own dump of the stock Elcotel EPROM (PCM 05.04.04), a compiled ROM
@@ -441,7 +504,7 @@ can begin with the stock firmware's own start-up code instead of
 ELCOMPILER's copy of its steps:
 
 ```
-bin\elcompiler.exe hello.bas --stock Elcotel_PGM_5.4.4_1999_27C512.BIN
+bin\elcompiler.exe examples\coinphone.bas --stock Elcotel_PGM_5.4.4_1999_27C512.BIN
 ```
 
 or, in the window, **Build > Start ROMs with the stock firmware's
@@ -467,12 +530,12 @@ program as a firmware update, sent over the phone line like a rate file,
 with no chip to burn:
 
 ```
-bin\elcompiler.exe hello.bas --v94                 -> hello.v94, hello.upgrade.bin
+bin\elcompiler.exe examples\dial1234.bas --v94     -> dial1234.v94, dial1234.upgrade.bin
 ```
 
 or **Make update (.V94)** in the window. Send the `.v94` with PNM Plus
 ("Download Program") or the Payphone Network Manager (Download Program, or
-`payphone-manager --call ... program:hello.v94`). It's laid out the way both
+`payphone-manager --call ... program:dial1234.v94`). It's laid out the way both
 of them and the stock firmware read a PNM program file:
 
 - **The header**, 168 bytes: byte 2 = 2 (a program), byte 5 = 80h, `LP` (the
@@ -504,7 +567,7 @@ of them and the stock firmware read a PNM program file:
 
 The stock firmware is still in the EPROM under your program, and it's what
 answers PNM. A program that uses `SLEEP` while the handset is down (as
-`dial1234`, `payphone` and `quiz` do) lets it: when the line rings, the runtime puts
+`dial1234`, `codelock` and `polski` do) lets it: when the line rings, the runtime puts
 the EPROM's lower half back and starts the stock firmware, which answers and
 takes options, rates or the next program as usual. Once it has been idle for
 a while (under a minute in the emulator) it switches the board off, and the
@@ -521,17 +584,17 @@ one if you sent it. So:
   overwrote the stock firmware's call records: make them again.
 
 In the emulator, `dial1234` was sent to a phone, then another program over it,
-then `payphone` over that. Each time the phone answered, installed the new
+then a third over that. Each time the phone answered, installed the new
 program and ran it, and the stock firmware's call records were unchanged.
 
-`hello.upgrade.bin` is the 32 KB image itself. The Elcotel emulator runs it
+`dial1234.upgrade.bin` is the 32 KB image itself. The Elcotel emulator runs it
 the way the phone would after a download: with `ELCOTEL_ROM` set to the stock
-5.4.4 dump, `IMAGE=hello.upgrade.bin` and `VERSION=keep`, `elcotel-emu
+5.4.4 dump, `IMAGE=dial1234.upgrade.bin` and `VERSION=keep`, `elcotel-emu
 --programtest` has the stock EPROM check the image and run the program, which
 then handles a call.
 
 The download works in the emulator: its `--programtest` with `PNM=1` and
-`V94=hello.v94` (or the FW ROM tab's **Send a .V94 update...**) sends the
+`V94=dial1234.v94` (or the FW ROM tab's **Send a .V94 update...**) sends the
 file over the emulated modem as PNM Plus does, block by block. The stock
 firmware takes it, runs the loader, restarts and runs the program; the BASIC
 rewrite of the stock firmware (31 blocks, about nine and a half minutes at

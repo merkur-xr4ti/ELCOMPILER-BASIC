@@ -176,10 +176,15 @@ pub enum Stmt {
     End,
     Dim(Vec<(String, i64)>),
     Pause(Expr),
-    Say(Expr, Option<Expr>),
+    /// Prompt, voice ROM page, and the most hundredths of a second to play.
+    Say(Expr, Option<Expr>, Option<Expr>),
     Dial(Expr),
     Collect,
     Refund,
+    /// Charge the coin relay now (instead of at every lift).
+    Charge,
+    /// A recording carried in the program: its number (SAY n, 2) and WAV file.
+    Prompt(i64, String),
     Out(Expr, Expr),
     Poke(Expr, Expr),
     ClearKeys,
@@ -214,6 +219,9 @@ pub const FUNCTIONS: &[(&str, usize, usize, bool)] = &[
     ("CREDIT", 0, 0, false),
     ("COIN", 0, 0, false),
     ("TICKS", 0, 0, false),
+    ("COINTICKS", 0, 0, false),
+    ("HOUR", 0, 0, false),
+    ("MINUTE", 0, 0, false),
     ("MODEMIN", 0, 0, false),
     ("CARRIER", 0, 0, false),
     ("NVPEEK", 1, 1, false),
@@ -228,7 +236,7 @@ pub const FUNCTIONS: &[(&str, usize, usize, bool)] = &[
 
 const KEYWORDS: &[&str] = &[
     "LET", "PRINT", "IF", "THEN", "ELSE", "ELSEIF", "END", "ENDIF", "FOR", "TO", "STEP", "NEXT", "WHILE", "WEND", "DO", "LOOP",
-    "UNTIL", "EXIT", "GOTO", "GOSUB", "RETURN", "DIM", "PAUSE", "SAY", "DIAL", "COLLECT", "REFUND", "OUT", "POKE",
+    "UNTIL", "EXIT", "GOTO", "GOSUB", "RETURN", "DIM", "PAUSE", "SAY", "DIAL", "COLLECT", "REFUND", "CHARGE", "PROMPT", "OUT", "POKE",
     "CLEARKEYS", "STOP", "AND", "OR", "XOR", "NOT", "MOD", "REM", "MODEMON", "MODEMOFF", "MODEMOUT", "NVPOKE", "SLEEP",
 ];
 
@@ -644,13 +652,32 @@ impl<'a> P<'a> {
             "SAY" => {
                 let n = self.expr()?;
                 let page = if self.eat_sym(",") { Some(self.expr()?) } else { None };
-                push(out, Stmt::Say(n, page));
+                // SAY n, page, most: play at most `most` hundredths of a second
+                let most = if page.is_some() && self.eat_sym(",") { Some(self.expr()?) } else { None };
+                push(out, Stmt::Say(n, page, most));
             }
             "DIAL" => {
                 let e = self.expr()?;
                 push(out, Stmt::Dial(e));
             }
+            "PROMPT" => {
+                // PROMPT n, "file.wav": a recording carried in the program,
+                // played with SAY n, 2
+                let n = match self.peek() {
+                    Some(Tok::Num(k)) if (0..=127).contains(k) => *k,
+                    _ => return self.err("PROMPT needs a plain number 0-127 first: PROMPT 1, \"hello.wav\""),
+                };
+                self.p += 1;
+                self.want_sym(",")?;
+                let f = match self.peek() {
+                    Some(Tok::Str(s)) => s.clone(),
+                    _ => return self.err("PROMPT needs the WAV file's name in quotes: PROMPT 1, \"hello.wav\""),
+                };
+                self.p += 1;
+                push(out, Stmt::Prompt(n, f));
+            }
             "COLLECT" => push(out, Stmt::Collect),
+            "CHARGE" => push(out, Stmt::Charge),
             "REFUND" => push(out, Stmt::Refund),
             "CLEARKEYS" => push(out, Stmt::ClearKeys),
             "SLEEP" => push(out, Stmt::Sleep),

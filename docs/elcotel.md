@@ -18,8 +18,11 @@ same calls and compared prompt by prompt and byte by byte.
 ## What it does, as the original does
 
 - **Collecting the number:** dial tone comes from the line; the number is
-  complete 6 seconds after the last key (`#` is not "end of dialing": it
-  makes the number invalid).
+  complete 5 seconds after the last key with a rate file, 6 on a new board
+  (`0` alone a second sooner). 1 and a toll-free number, and 950 and four
+  digits, are complete straight away (about a second later on a new board,
+  which then refuses them). `#` is not "end of dialing": it makes the number
+  invalid.
 - **Free calls:** 911, and toll-free numbers (800, 822, 833, 844, 855, 866,
   877, 888) once rates are loaded: "thank you", then dialed. `0` alone dials
   the operator as 0 then `#`.
@@ -28,10 +31,12 @@ same calls and compared prompt by prompt and byte by byte.
   Caribbean (the out-of-state block is on unless PNM clears it), and the area
   codes the rate file doesn't allow: "this call is not allowed, please hang
   up and try again".
-- **Paid calls:** "please deposit 50 cents for 3 minutes", again every
-  10 seconds, giving up after 30 seconds and returning the coins. Coins
-  dropped before dialing count. A coin short of the price gets the rest asked
-  2.8 seconds later. Paid: "thank you", then dialed (with a rate file,
+- **Paid calls:** "please deposit 50 cents for 3 minutes", again 9.7, 19.7
+  and 29.7 seconds later, giving up 30 seconds after the first time (in the
+  middle of a word if need be) and returning the coins. Coins dropped before
+  dialing count. A coin short of the price gets the rest asked 2.9 seconds
+  after it came in (then every 10 seconds), and the phone gives up 15 seconds
+  after the last coin. Paid: "thank you", then dialed (with a rate file,
   7-digit numbers get the area code in front and 1+ numbers lose the 1).
 - **Paid time:** counted from the end of dialing. 28 and 6 seconds before it
   runs out it asks for the next period; paying gives "thank you" and more
@@ -250,6 +255,18 @@ it in place of its own lower half and it handles a call (the emulator's
 tests show: the stock firmware switches its modem serial port between two
 speeds during a call, and this version keeps the slower, so the 512-byte
 reply to command 22 takes about 9 seconds.
+
+Since then the phone sleeps while the handset is down (`SLEEP`, the board off
+as the original switches itself off), and starts again at a lift, a ring or
+the hourly wake-up. Only a real power-up refunds the escrow and checks the
+memory (`NVSTATE` at 60F4 tells the two apart), and the inactivity alarm's
+hour and the handset alarm's count are kept there over sleeps. As an update
+file it hands rings to the stock firmware (which answers PNM Plus and can
+take another program), and as a ROM its own modem answers, as before. A
+dialled call connects the mouthpiece (the runtime sets port A0 to 0Bh, as
+the original's dialing script does). A hang-up whose coins have to move stays
+off the line 2 seconds before taking it again to charge the coin relay (the
+original takes 0.5 s, which some lines treat as a hook flash).
 
 ## What is inferred, not proven
 

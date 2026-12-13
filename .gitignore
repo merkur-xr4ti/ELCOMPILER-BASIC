@@ -1,6 +1,5 @@
 /target
 *.bin
 *.lst
-!examples/quiz-voice.bin
 *.v94
 !examples/*.v94

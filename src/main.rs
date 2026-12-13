@@ -108,6 +108,7 @@ fn run(input: &Path, output: Option<PathBuf>, list: bool, stock: Option<&Path>) 
         },
         None => None,
     };
+    elcompiler::set_source_folder(input.parent().map(|p| p.to_path_buf()));
     let made = match &stock_rom {
         Some(b) => elcompiler::compile_stock_start(&src, &name, b),
         None => compile(&src, &name),
@@ -150,6 +151,7 @@ fn run_v94(input: &Path, output: Option<PathBuf>, list: bool, version: &str) -> 
         }
     };
     let name = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "PROGRAM".into());
+    elcompiler::set_source_folder(input.parent().map(|p| p.to_path_buf()));
     let (image, asm, listing, free) = match elcompiler::compile_upgrade_as(&src, &name, version) {
         Ok(r) => r,
         Err(e) => {

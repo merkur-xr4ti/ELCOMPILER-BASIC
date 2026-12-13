@@ -9,8 +9,14 @@
 ' classifier was read from the firmware's own code (4166-47A3) and its digit
 ' tables (430A-434E). Timings below are the ones measured on the original.
 '
-' Remote programming: like the original, the phone answers a call with its
-' modem on the second ring while the handset is down, and PNM Plus (or
+' Hung up, the phone sleeps with the board off, as the original does between
+' calls, so it can run on the line's power. As an update file (.V94) it
+' hands every ring to the stock firmware, as the other examples do: PNM
+' Plus then talks to the stock firmware (rate files sent that way stay with
+' it; options are shared, below), and can send another program.
+'
+' Remote programming, in a ROM: like the original, the phone answers a call
+' with its modem on the second ring while the handset is down, and PNM Plus (or
 ' Elcotel Manager, or the emulator's Rate file tab) can log on with the
 ' station id and password, download a rate file, read the versions, status,
 ' clock, call counters and call records, store and reload, and hang up (see
@@ -53,13 +59,24 @@ HOMENPA$ = "517"    ' the phone's area code and exchange: calls to its own
 HOMENXX$ = "299"    ' exchange are local (rate band 1)
 
 ' timings measured on the original, in hundredths of a second
-DIGITWAIT = 600     ' the number is complete 6 s after the last key
+DIGITWAIT = 615     ' the number is complete 6 s after the last key (and the
+                    '    original is 0.15 s more starting to speak)
+RATEDWAIT = 510     ' ... 5 s with a rate file
+OPWAIT = 500        ' 0 alone (the operator): 5 s
+RATEDOP = 408       ' ... 4 s with a rate file
+EARLY950 = 112      ' 950 and 4 digits: complete 1.1 s after the last key
+RATED950 = 27       ' ... 0.3 s with a rate file
+EARLYFREE = 102     ' 1 and a toll-free number: 1 s after the last key
+RATEDFREE = 0       ' ... at once with a rate file
 TELEDIGIT = 500     ' ... 5 s for the bypass code (# first) and technician codes
 TELEGAP = 260       ' a technician report is said again 2.6 s after it ends
 VTWAIT = 3000       ' remote voice telemetry: hang up after 30 s with no key
-REPEATSAY = 1000    ' "please deposit..." again every 10 s
-PAYWAIT = 3000      ' and given up 30 s after the first time
-COINSAY = 280       ' a coin short of the price: the rest is asked 2.8 s later
+REPEATSAY = 1000    ' "please deposit..." again 10 s after it last started
+FIRSTSAY = 972      ' ... the first repeat 9.72 s after the first time
+PAYWAIT = 3000      ' given up 30 s after the first time, mid-word if need be
+COINWAIT = 1500     ' ... or 15 s after the last coin
+COINSAY = 290       ' a coin short of the price: the rest is asked 2.9 s
+                    '    after it came in
 TELEWAIT = 410      ' technician mode: the first code must start within 4.1 s
 ' and in seconds, around the end of each paid period
 WARN1 = 28          ' first "please deposit" 28 s before the time runs out
@@ -123,10 +140,29 @@ PW(4) = 16 : PW(5) = 32 : PW(6) = 64 : PW(7) = 128
 
 ' ---- the phone ------------------------------------------------------------
 
+' While the handset is down the phone sleeps (SLEEP: the board off, as the
+' original switches itself off), and every lift, ring or hourly wake-up
+' starts this program again from here, with its variables cleared. NVSTATE
+' says whether this start is such a wake-up (A5h) or a power-up, and keeps
+' the hour the inactivity count last saw and the handset alarm's count.
+NVSTATE = &H60F4
+' In an update file (.V94; its RAM is mapped with CBR 2Ah, a ROM's with 12h)
+' a ring while the phone sleeps goes to the stock firmware, which answers
+' PNM Plus, takes rate files and options, and can be sent another program.
+' In a ROM there is no stock firmware: this program's own modem answers.
+ISUPD = IN(&H38) = &H2A
+WOKE = NVPEEK(NVSTATE) = &HA5
+NVPOKE NVSTATE, 0
 PRINT "ELCOTEL PCM 05.04.04 CALL HANDLING IN BASIC"
-REFUND                      ' at power-up the original empties the escrow
 LASTHR = -1                 ' the hour the inactivity count last saw
-GOSUB CheckMemory
+IF WOKE THEN
+    Y = NVPEEK(NVSTATE + 1)
+    IF Y >= 1 AND Y <= 24 THEN LASTHR = Y - 1
+    HN = NVPEEK(NVSTATE + 2)
+ELSE
+    REFUND                  ' at power-up the original empties the escrow
+    GOSUB CheckMemory
+END IF
 GOSUB LoadSettings
 IF NOT NVOK THEN
     AN = 10                 ' bad rates: no rate file
@@ -142,22 +178,33 @@ Idle:
     WASRING = 0
     LASTRING = TICKS - 100
     DO WHILE ONHOOK
-        ' ringing while the handset is down: the modem answers (PNM Plus)
-        IF RINGING THEN LASTRING = TICKS
-        RNOW = TICKS - LASTRING < 30
-        IF RNOW AND NOT WASRING THEN
-            RINGS = RINGS + 1
-            RSTART = TICKS
-            PRINT "RING "; RINGS
+        ' ringing while the handset is down: the modem answers (PNM Plus).
+        ' In an update file the stock firmware does, from SLEEP.
+        RNOW = FALSE
+        IF NOT ISUPD THEN
+            IF RINGING THEN LASTRING = TICKS
+            RNOW = TICKS - LASTRING < 30
+            IF RNOW AND NOT WASRING THEN
+                RINGS = RINGS + 1
+                RSTART = TICKS
+                PRINT "RING "; RINGS
+            END IF
+            IF WASRING AND NOT RNOW AND ANSWERRINGS > 0 AND RINGS >= ANSWERRINGS THEN
+                GOSUB Remote
+                RINGS = 0
+                LASTRING = TICKS - 100
+            END IF
+            WASRING = RNOW
+            IF RINGS > 0 AND NOT RNOW AND TICKS - RSTART > 900 THEN RINGS = 0
         END IF
-        IF WASRING AND NOT RNOW AND ANSWERRINGS > 0 AND RINGS >= ANSWERRINGS THEN
-            GOSUB Remote
-            RINGS = 0
-            LASTRING = TICKS - 100
-        END IF
-        WASRING = RNOW
-        IF RINGS > 0 AND NOT RNOW AND TICKS - RSTART > 900 THEN RINGS = 0
         GOSUB HourCheck
+        ' nothing going on (the hourly job done, no ring being counted): the
+        ' board off until a lift, a ring or the next hour
+        IF HCDONE AND RINGS = 0 AND NOT RNOW THEN
+            NVPOKE NVSTATE, &HA5
+            SLEEP
+            NVPOKE NVSTATE, 0   ' still on: the handset was lifted, or a ring came
+        END IF
     LOOP
     PRINT "OFF HOOK"
     PRE$ = ""
@@ -339,35 +386,43 @@ CoinCall:
     PRINT N$; ": "; PRICE; " CENTS";
     IF MINS > 0 THEN PRINT " FOR "; MINS; " MIN, THEN "; ADDP; " PER "; ADDM; " MIN" ELSE PRINT ", NO TIME LIMIT"
     IF CREDIT >= PRICE THEN GOTO Paid
+    ' times in ticks from T0: NEXTSAY the next "please deposit", DL when it's
+    ' given up (that breaks off a prompt mid-word, as the original does)
     T0 = TICKS
+    C = COIN                        ' coins from before are in CREDIT already
+    LC = COINTICKS
     NEXTSAY = 0
+    DL = PAYWAIT
     DO
         IF ONHOOK THEN GOTO HungUp
         C = COIN
         IF C THEN
             PRINT "COIN "; C; " CENTS, "; CREDIT; " OF "; PRICE
             IF CREDIT >= PRICE THEN GOTO Paid
-            NEXTSAY = TICKS - T0 + COINSAY
+            ' timed from when the coin came in, even during a prompt
+            LC = COINTICKS
+            NEXTSAY = LC - T0 + COINSAY
+            DL = LC - T0 + COINWAIT
         END IF
         E = TICKS - T0
-        IF E >= PAYWAIT THEN GOTO NotPaid
+        IF E >= DL THEN GOTO NotPaid
         IF E >= NEXTSAY THEN
             A = PRICE - CREDIT
             M = MINS
             SAYSTOP = PRICE
+            DLON = TRUE
             GOSUB SayDeposit
-            NEXTSAY = E + REPEATSAY
+            DLON = FALSE
+            IF NEXTSAY = 0 THEN NEXTSAY = FIRSTSAY ELSE NEXTSAY = NEXTSAY + REPEATSAY
         END IF
     LOOP
 
 NotPaid:
     PRINT "NOT PAID IN TIME"
-    SAY 30                  ' the original starts asking a fourth time...
-    SAY 31
-    SAY 30                  ' ...and breaks off
+    SAY 30
     SAY 41
+    IF CREDIT > 0 THEN REFUND       ' the original's coins drop as "try again" starts
     SAY 42
-    IF CREDIT > 0 THEN REFUND
     SAY 30
     SAY 30
     SAY 30
@@ -500,11 +555,13 @@ HungUp:
 
 ' ---- pieces ---------------------------------------------------------------
 
-' The number dialed, into N$: it's complete DIGITWAIT after the last key.
+' The number dialed, into N$: it's complete DWAIT after the last key (at
+' once for 1 and a toll-free number, or 950 and 4 digits).
 ' N$ = "" if the handset went down first. PRE$ holds a key already pressed.
 GetNumber:
     N$ = PRE$
     PRE$ = ""
+    EW = -1
     T = TICKS
     DO
         IF ONHOOK AND NOT VT THEN
@@ -519,8 +576,21 @@ GetNumber:
         IF K THEN
             IF LEN(N$) < 24 THEN N$ = N$ + CHR$(K)
             T = TICKS
+            ' 1 and a toll-free number, or 950 and 4 digits: complete sooner
+            EW = -1
+            IF NOT TELE AND NOT VT THEN
+                L = LEN(N$)
+                IF L = 7 AND LEFT$(N$, 3) = "950" THEN EW = W950
+                IF L = 11 AND LEFT$(N$, 1) = "1" THEN
+                    A$ = MID$(N$, 2, 3)
+                    GOSUB NpaBand
+                    IF B = 7 THEN EW = WFREE
+                END IF
+            END IF
         END IF
-        DW = DIGITWAIT
+        DW = DWAIT
+        IF N$ = "0" THEN DW = OWAIT
+        IF EW >= 0 THEN DW = EW
         IF (TELE OR LEFT$(N$, 1) = "#") AND NOT VT THEN DW = TELEDIGIT
         IF VT THEN DW = 530         ' keys from the line: 5.3 s
         IF LEN(N$) > 0 AND TICKS - T > DW THEN RETURN
@@ -849,12 +919,20 @@ SayNumber:
 
 ' Prompt P, unless the coins asked for have come in.
 ' In technician mode a key pressed stops the rest (kept in TK).
+' Asking for coins (DLON), it's cut short when time runs out (CoinCall's DL).
 Say1:
     IF TELE THEN
         IF TK = 0 THEN TK = KEY
         IF TK THEN RETURN
     END IF
-    IF CREDIT < SAYSTOP THEN SAY P
+    IF CREDIT >= SAYSTOP THEN RETURN
+    IF DLON THEN
+        IF COINTICKS <> LC THEN DL = COINTICKS - T0 + COINWAIT
+        R = T0 + DL - TICKS
+        IF R > 0 THEN SAY P, 0, R
+        RETURN
+    END IF
+    SAY P
     RETURN
 
 ' Whole seconds since LASTT was set, kept in SECS (TICKS wraps every 327 s).
@@ -920,6 +998,18 @@ LoadSettings:
         IF NVPEEK(NVOPT + &H243) AND 2 THEN ASUP = 1 ELSE ASUP = 0
     END IF
     NVOK = NVPEEK(NVMAGIC) = 69 AND NVPEEK(NVMAGIC + 1) = 66
+    ' with a rate file the original takes a number as complete 1 s sooner
+    IF NVOK OR RATEFILE THEN
+        DWAIT = RATEDWAIT
+        OWAIT = RATEDOP
+        W950 = RATED950
+        WFREE = RATEDFREE
+    ELSE
+        DWAIT = DIGITWAIT
+        OWAIT = OPWAIT
+        W950 = EARLY950
+        WFREE = EARLYFREE
+    END IF
     IF NVOK THEN
         H$ = ""
         FOR I = 18 TO 23
@@ -982,13 +1072,15 @@ HandsetCheck:
         PAUSE 10
     NEXT
     IF NS = 13 THEN
-        HN = HN + 1
+        IF HN < 2 THEN HN = HN + 1
+        NVPOKE NVSTATE + 2, HN      ' kept while the phone sleeps
         IF HN >= 2 THEN
             AN = 2
             GOSUB RaiseAlarm
         END IF
     ELSE
         HN = 0
+        NVPOKE NVSTATE + 2, 0
         IF NVPEEK(NVALARM + 2) THEN
             NVPOKE NVALARM + 2, 0
             PRINT "HANDSET QUIET AGAIN"
@@ -1037,6 +1129,7 @@ BattCheck:
 HourCheck:
     IF TICKS - HCT < 100 THEN RETURN
     HCT = TICKS
+    HCDONE = TRUE
     GOSUB BattCheck
     HR = (IN(&H85) AND 3) * 10 + (IN(&H84) AND 15)  ' the hour (24-hour time)
     IF HR = LASTHR THEN RETURN
@@ -1054,6 +1147,7 @@ HourCheck:
         END IF
     END IF
     LASTHR = HR
+    NVPOKE NVSTATE + 1, HR + 1      ' kept while the phone sleeps
     RETURN
 
 ' The original's factory options (its table at 9883): all of C000-CFFD

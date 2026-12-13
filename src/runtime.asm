@@ -63,7 +63,7 @@ RT_RIDLE     EQU 0E03Eh     ; 2  A5h, then port 60 bit 3 as it reads with no rin
 RT_KEYBUF    EQU 0E020h     ; 16 keypad presses waiting
 RT_NUMBUF    EQU 0E040h     ; 32
 ; what the board did, kept over starts (the RAM clear leaves E060-E06F) and
-; read with PEEK by examples/check.bas: each count stops at 255
+; a program can read with PEEK: each count stops at 255
 RT_DIAG      EQU 0E060h     ; 2  5AA5h once the counts below are set up
 RT_DSTARTS   EQU 0E062h     ; 1  starts, of every kind
 RT_DLIFTS    EQU 0E063h     ; 1  the handset believed lifted
@@ -85,6 +85,10 @@ RT_DSAW      EQU 0E071h     ; 5  what the stock firmware left after that hand-ov
                             ;    it switched itself off cleanly, FF it started and didn't), F217
                             ;    (its 64 Hz tick's last look at port 60: not 0 once a tick ran),
                             ;    F196 (0A: it took a ring and waits for the next) and F0A3
+RT_OFFAT     EQU 0E076h     ; 2  RT_TICKS when the phone last let go of the line
+RT_SAYMAX    EQU 0E078h     ; 2  the next prompt plays at most this many ticks (0: all of it)
+RT_SAYEND    EQU 0E07Ah     ; 2  ... RT_TICKS when the prompt playing stops (0: when it ends)
+RT_COINT     EQU 0E07Ch     ; 2  RT_TICKS when the last coin arrived (COINTICKS)
 RT_RXBUF     EQU 0E080h     ; 128 bytes received from the modem (ASCI0)
 
         ORG 0
@@ -208,6 +212,8 @@ RT_INITQ:
         LD BC,1F7Fh
         LD (HL),0
         LDIR
+        LD HL,-200          ; off the line long enough already (RT_RELAY)
+        LD (RT_OFFAT),HL
         EXX                 ; what RT_QUIET keeps
         LD (RT_DUDS),HL
         LD A,E
@@ -450,6 +456,10 @@ RT_LINEOFF:
         XOR A
         LD (RT_LINE),A
         IN A,(0A8h)
+        PUSH HL
+        LD HL,(RT_TICKS)
+        LD (RT_OFFAT),HL
+        POP HL
         RET
 
 ; The steps of taking the line for a lifted handset (from the tick, when
@@ -945,6 +955,41 @@ RT_SECS:                    ; HL = seconds into the hour, from the clock chip. C
         ADD HL,DE
         RET
 
+; HOUR and MINUTE: HL = the clock chip's hour (0-23) or minute (0-59), from
+; its two digits at ports C (units) and C+1 (tens), read until two reads
+; agree (a digit turning over between the reads is read again). Changes A, B, DE
+RT_HOURS:
+        LD C,84h
+        JR RT_CLOCK2
+RT_MINS:
+        LD C,82h
+RT_CLOCK2:
+        LD B,0
+RT_CLOCK3:
+        CALL RT_CLOCK4
+        LD E,A
+        CALL RT_CLOCK4
+        CP E
+        JR NZ,RT_CLOCK3
+        LD L,A
+        LD H,B
+        RET
+RT_CLOCK4:                  ; A = the two digits as a number
+        INC C
+        IN A,(C)            ; tens (in 24-hour time the hour's bit 2 is 0)
+        DEC C
+        AND 07h
+        LD D,A
+        ADD A,A
+        ADD A,A
+        ADD A,D
+        ADD A,A
+        LD D,A
+        IN A,(C)            ; units
+        AND 0Fh
+        ADD A,D
+        RET
+
 RT_RINGNOW:                 ; NZ while the ring input is away from its rest level. Changes A
         PUSH HL
         LD HL,RT_RIDLE+1
@@ -1126,6 +1171,8 @@ RT_SCANR1:
         LD A,(RT_A0)
         BIT 3,A
         JR Z,RT_SCAN1
+        BIT 1,A
+        JR NZ,RT_SCAN1      ; in a call: the earpiece stays on the line
         AND 0F7h            ; the first key stops the dial tone
         LD (RT_A0),A
         OUT (0A0h),A
@@ -1176,6 +1223,8 @@ RT_ADDCOIN:             ; HL = cents
         LD HL,(RT_COINS)
         ADD HL,DE
         LD (RT_COINS),HL
+        LD HL,(RT_TICKS)    ; when it arrived (COINTICKS)
+        LD (RT_COINT),HL
         POP DE
         RET
 
@@ -1476,9 +1525,19 @@ RT_RELAY2:
         LD A,(RT_HOOK)
         OR A
         JR Z,RT_RELAY2A
-        EI                  ; just hung up: half a second off the line first (as
-        LD HL,500           ; stock), so the call really ends
-        CALL RT_PAUSE
+        EI                  ; just hung up: 2 s off the line first, so the call really
+RT_RELAYW:                  ; ends. Stock waits 0.5 s, which a line can take for a
+        LD HL,(RT_TICKS)    ; hook flash: the call is held, not ended. Counted from
+        LD DE,(RT_OFFAT)    ; letting go, so a PAUSE after the hang-up counts too
+        OR A
+        SBC HL,DE
+        LD DE,200
+        OR A
+        SBC HL,DE
+        JR NC,RT_RELAYW1
+        HALT
+        JR RT_RELAYW
+RT_RELAYW1:
         DI
 RT_RELAY2A:
         LD A,1
@@ -1537,6 +1596,51 @@ RT_RELAY5:
         LD HL,RT_HOOK
         OR (HL)
         CALL Z,RT_GETLINE   ; lifted meanwhile
+        EI
+        RET
+
+; CHARGE: charge the coin relay now, with the handset up, staying on the
+; line (the same steps as at a lift, less letting go of the line). A program
+; with CHARGE isn't charged at every lift; COLLECT and REFUND still charge
+; first if it hasn't been. Does nothing with the handset down or once charged.
+RT_CHARGENOW:
+        DI
+        LD A,(RT_LINEWAIT)
+        OR A
+        JR Z,RT_CHGN1
+        EI
+        HALT                ; the handset was just lifted: let that finish
+        JR RT_CHARGENOW
+RT_CHGN1:
+        LD A,(RT_CHARGED)
+        LD HL,RT_HOOK
+        OR (HL)
+        JR NZ,RT_CHGN9
+        INC A
+        LD (RT_KEEP),A
+        LD (RT_LINE),A
+        CALL RT_CHARGE
+RT_CHGN2:
+        EI
+        HALT
+        LD A,(RT_LINEWAIT)
+        OR A
+        JR NZ,RT_CHGN2
+        LD HL,90
+        CALL RT_PAUSE
+        IN A,(0B0h)
+        LD HL,20
+        CALL RT_PAUSE
+        DI
+        XOR A
+        LD (RT_KEEP),A
+        LD A,(RT_HOOK)
+        OR A
+        JR Z,RT_CHGN9
+        XOR A               ; hung up meanwhile: let go of the line
+        LD (RT_CHARGED),A
+        CALL RT_DROP
+RT_CHGN9:
         EI
         RET
 
@@ -1611,6 +1715,24 @@ RT_DIAL9:
         AND 0FEh
         LD (RT_A8),A
         OUT (0A8h),A
+        ; the call's speech path, as the stock firmware sets it once a number
+        ; is dialled (its codes 28h and 0Fh, 2C4C and 2C60): A0 bit 3 the line
+        ; to the earpiece, bits 0-1 the mouthpiece to the line (A0 = 0Bh), and
+        ; port 60 bit 2 on, as its prompts leave it for the rest of a call
+        LD A,(RT_HOOK)
+        OR A
+        RET NZ              ; dialled with the handset down: no one to talk
+RT_TALK:
+        DI
+        LD A,(RT_A0)
+        OR 0Bh
+        LD (RT_A0),A
+        OUT (0A0h),A
+        LD A,(RT_P60)
+        OR 04h
+        LD (RT_P60),A
+        OUT (60h),A
+        EI
         RET
 
 RT_DIALCH:
@@ -1787,6 +1909,42 @@ RT_SCMP:                ; carry set when HL < DE (signed)
         LD D,A
         OR A
         SBC HL,DE
+        RET
+
+RT_AND:                 ; HL = HL AND DE
+        LD A,L
+        AND E
+        LD L,A
+        LD A,H
+        AND D
+        LD H,A
+        RET
+
+RT_OR:                  ; HL = HL OR DE
+        LD A,L
+        OR E
+        LD L,A
+        LD A,H
+        OR D
+        LD H,A
+        RET
+
+RT_XOR:                 ; HL = HL XOR DE
+        LD A,L
+        XOR E
+        LD L,A
+        LD A,H
+        XOR D
+        LD H,A
+        RET
+
+RT_NOT:                 ; HL = NOT HL
+        LD A,H
+        CPL
+        LD H,A
+        LD A,L
+        CPL
+        LD L,A
         RET
 
 RT_LT:
@@ -1982,7 +2140,8 @@ RT_SRIGHT2:
         LD H,0
         JP RT_SMID
 
-RT_SEQ:                 ; HL = true when the texts at HL and DE are equal
+RT_SEQ:                 ; HL = true when the texts at HL and DE are equal, Z set too
+                        ; (the compiler jumps on Z: keep it so)
         LD A,(DE)
         CP (HL)
         JR NZ,RT_SEQ0
@@ -2097,6 +2256,39 @@ RT_PRINTNUM:            ; HL = number
         LD HL,RT_NUMBUF
         JP RT_PUTS
 
+; SAY n, 2: prompt B from the program's own table (PROMPT n, "file.wav"),
+; 3 words each: start, length, the physical 64 KB bank it is in
+RT_SAYOWN:
+        LD A,B
+        CP RT_VCOUNT
+        RET NC              ; not one of them
+        LD L,A
+        LD H,0
+        LD D,H
+        LD E,L
+        ADD HL,HL
+        ADD HL,DE
+        ADD HL,HL           ; 6 bytes each
+        LD DE,RT_VTAB
+        ADD HL,DE
+        LD E,(HL)
+        INC HL
+        LD D,(HL)
+        INC HL
+        LD C,(HL)
+        INC HL
+        LD B,(HL)
+        INC HL
+        LD A,B
+        OR A
+        JR NZ,RT_SAYOWN1
+        LD A,C
+        CP 2
+        RET C               ; not given
+RT_SAYOWN1:
+        LD A,(HL)
+        JP RT_SAY1
+
 ; where an upgrade image's program starts (it flows around the SAY block)
 RT_FREE:
 
@@ -2107,12 +2299,28 @@ RT_FREE:
         ORG 63A3h
 RT_SAY:                 ; A = prompt number (H = 0), E = voice ROM page 0 / 1
         LD B,A
+        PUSH HL             ; SAY n, page, most: when to break the prompt off
+        LD HL,(RT_SAYMAX)
+        LD A,H
+        OR L
+        JR Z,RT_SAY0
+        PUSH DE
+        LD DE,(RT_TICKS)
+        ADD HL,DE
+        POP DE
+RT_SAY0:
+        LD (RT_SAYEND),HL
+        LD HL,0
+        LD (RT_SAYMAX),HL
+        POP HL
         LD A,H
         OR A
         RET NZ
         LD A,B
         CP 128
         RET NC
+        BIT 1,E
+        JP NZ,RT_SAYOWN     ; page 2: one of the program's own prompts
         LD A,E
         AND 1
         OUT (0A3h),A        ; which half of the voice ROM
@@ -2137,15 +2345,16 @@ RT_SAY:                 ; A = prompt number (H = 0), E = voice ROM page 0 / 1
         OUT0 (3Ah),A        ; back to the usual map
         LD A,B
         OR A
-        JR NZ,RT_SAY1
+        JR NZ,RT_SAY0V
         LD A,C
         CP 2
         RET C               ; empty entry
-RT_SAY1:
-        OUT0 (28h),E        ; DMA 1 source: physical 1xxxx
-        OUT0 (29h),D
-        LD A,1
+RT_SAY0V:
+        LD A,1              ; the voice ROM: physical 1xxxx
+RT_SAY1:                    ; DE = start, BC = length, A = its physical 64 KB bank
         OUT0 (2Ah),A
+        OUT0 (28h),E        ; DMA 1 source
+        OUT0 (29h),D
         LD A,40h
         OUT0 (2Bh),A        ; DMA 1 destination: port 40 (the CVSD codec)
         XOR A
@@ -2194,14 +2403,24 @@ RT_SAY2:
         IN0 A,(30h)
         AND 80h
         JR Z,RT_SAY3        ; finished
+        LD HL,(RT_SAYEND)
+        LD A,H
+        OR L
+        JR Z,RT_SAY6
+        LD DE,(RT_TICKS)
+        SCF
+        SBC HL,DE           ; negative once the time is up
+        JP M,RT_SAYCUT
+RT_SAY6:
         LD A,(RT_SAYHOOK)
         OR A
         JR NZ,RT_SAY2       ; began on hook: play it all
         LD A,(RT_HOOK)
         OR A
         JR Z,RT_SAY2
+RT_SAYCUT:
         LD A,10h
-        OUT0 (30h),A        ; the handset was hung up: stop
+        OUT0 (30h),A        ; the handset was hung up (or the time is up): stop
 RT_SAY3:
         IN0 A,(10h)
         AND 11h             ; timer 1 off, and its output pin (A18/TOUT) back to an
@@ -2225,7 +2444,10 @@ RT_SAY3:
         LD A,0A1h           ; hung up: at rest
         JR NZ,RT_SAY4
         LD A,(RT_A0)
+        BIT 1,A
+        JR NZ,RT_SAY5       ; in a call: back to talking (stock 659A puts A0 back whole)
         AND 0F7h
+RT_SAY5:
         LD (RT_A0),A
         OUT (0A0h),A        ; the keypad listens again
         LD A,(RT_SAYP60)    ; port 60 as before the prompt: OR A1h (stock 64BA) left

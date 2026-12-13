@@ -1,20 +1,42 @@
-' PAYPHONE: a small coin phone written in BASIC.
-'   911 and toll-free numbers (1-800, 888, 877, 866, 855, 844, 833) are free.
-'   Every other call costs PRICE cents, paid before it is dialed:
-'   "please deposit twenty-five cents", said again every 10 seconds, and
-'   given up after 30 (the coins go back).
+' POLSKI: a simple coin phone, 50 cents a call, with its own prompts in
+' Polish (the WAV files in polski-voice\, carried in the program with PROMPT
+' and played with SAY n, 2):
+'   1  "Proszę wrzucić pięćdziesiąt centów."  (please insert fifty cents)
+'   2  "Proszę wrzucić resztę należności."    (please insert the rest)
+'   3  "Dziękuję, Pete."                      (thank you, Pete)
+'   4  "Proszę odłożyć słuchawkę i spróbować ponownie."
+'                                             (please hang up and try again)
+'   Dial the number; when it's complete the phone asks for 50 cents, again
+'   every 10 seconds (the rest, once part is in), and gives up after 30
+'   (the coins go back). Paid: "thank you, Pete", then it dials.
+'   911 and toll-free numbers (1-800, 888, 877, 866, 855, 844, 833) are free:
+'   "thank you, Pete", then dialed.
 '   A number that stops short gets "please hang up and try again".
-'   The coins are kept once the call is answered, or once it has gone on for
-'   KEEPAFTER seconds (for a line that doesn't signal the answer), while
-'   the handset is still up; a call hung up before then gets them back.
+'   The coins are kept once the call is answered (on a line that reverses
+'   polarity), or KEEPAFTER seconds after dialing, while the handset is
+'   still up; hanging up sooner (a busy line, a wrong number) gets them back.
+'
+' polski-voice\make-voices.ps1 made the recordings; run it again after
+' adding a Polish voice to Windows for a native speaker's sound, then
+' compile again.
+'
+' Make the update file with
+'     elcompiler examples\polski.bas --v94
+' and send polski.v94 the same way as dial1234.v94.
 
-PRICE = 25
-KEEPAFTER = 30          ' seconds after dialing
+PROMPT 1, "polski-voice/wrzuc50.wav"
+PROMPT 2, "polski-voice/reszta.wav"
+PROMPT 3, "polski-voice/dziekuje.wav"
+PROMPT 4, "polski-voice/odloz.wav"
+
+PRICE = 50
+KEEPAFTER = 10          ' seconds after dialing
 WAITKEY = 300           ' a 7-digit number is complete 3 s after its last key
 GIVEUP = 600            ' a number that stops short: given up 6 s after its last key
 PAYWAIT = 3000          ' 30 s to pay
-SAYAGAIN = 1000         ' "please deposit..." every 10 s
+SAYAGAIN = 1000         ' asked again every 10 s
 
+PRINT "POLSKI"
 Idle:
     DO WHILE ONHOOK
         SLEEP               ' off until the handset is lifted; starts again from the top
@@ -51,14 +73,17 @@ Idle:
             E = TICKS - T0
             IF E >= PAYWAIT THEN GOTO NotPaid
             IF E >= NEXTSAY THEN
-                GOSUB SayDeposit
-                NEXTSAY = TICKS - T0 + SAYAGAIN
+                SAY 30
+                IF CREDIT = 0 THEN SAY 1, 2 ELSE SAY 2, 2
+                NEXTSAY = E + SAYAGAIN      ' 10 s from when it started
             END IF
         LOOP
         PRINT "PAID "; CREDIT
     END IF
 
     IF ONHOOK THEN GOTO HungUp
+    SAY 30
+    SAY 3, 2                ' "Dziękuję, Pete."
     DIAL N$
     PRINT "DIALED"
 
@@ -90,26 +115,7 @@ NotPaid:
     IF CREDIT > 0 THEN REFUND
 Invalid:
     SAY 30
-    SAY 41                  ' "please hang up and try again"
-    SAY 42
+    SAY 4, 2                ' "Proszę odłożyć słuchawkę i spróbować ponownie."
     DO WHILE OFFHOOK
     LOOP
     GOTO HungUp
-
-' "Please deposit twenty-five cents" (the price still owed), in the phone's
-' own voice: 31 "please deposit", 0-19 are prompts 0-19, the tens 22-29,
-' 34 "cents". Stops as soon as the coins are in.
-SayDeposit:
-    A = PRICE - CREDIT
-    IF A <= 0 OR ONHOOK THEN RETURN
-    SAY 30
-    SAY 31
-    IF CREDIT >= PRICE THEN RETURN
-    IF A < 20 THEN
-        SAY A
-    ELSE
-        SAY 20 + A / 10
-        IF A MOD 10 > 0 AND CREDIT < PRICE THEN SAY A MOD 10
-    END IF
-    IF CREDIT < PRICE THEN SAY 34
-    RETURN

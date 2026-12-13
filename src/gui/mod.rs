@@ -63,7 +63,7 @@ struct App {
     rom_label: HWND,
     rom_edit: HWND,
     rom_choose: HWND,
-    /// The person picked the ROM file themselves (else it goes next to the .bas).
+    /// The user picked the ROM file (else it goes next to the .bas).
     rom_chosen: bool,
     /// The stock PCM 05.04.04 dump whose start-up code compiled ROMs begin with.
     stock: Option<PathBuf>,
@@ -259,7 +259,7 @@ unsafe fn say(text: &str) {
     set_text(app(|a| a.out), text);
 }
 
-/// Where the ROM goes unless the person chose: next to the .bas file.
+/// Where the ROM goes unless the user chose one: next to the .bas file.
 unsafe fn default_rom() {
     let (edit, path, chosen) = app(|a| (a.rom_edit, a.path.clone(), a.rom_chosen));
     if !chosen {
@@ -433,6 +433,7 @@ unsafe fn compile_v94() {
     let src = String::from_utf16_lossy(&text).replace('\r', "\n");
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "PROGRAM".into());
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    crate::codegen::set_source_folder(path.parent().map(|p| p.to_path_buf()));
     let made = crate::compile_upgrade(&src, &name).and_then(|(image, asm, _, free)| crate::v94_file(&image).map(|f| (image, f, free, crate::upgrade_warning(&asm))));
     match made {
         Ok((image, v94, free, warning)) => {
@@ -472,6 +473,7 @@ unsafe fn compile() {
     let chosen = window_text(rom_edit);
     let bin = if chosen.trim().is_empty() { path.with_extension("bin") } else { PathBuf::from(chosen.trim()) };
     let stock = app(|a| a.stock.clone());
+    crate::codegen::set_source_folder(path.parent().map(|p| p.to_path_buf()));
     let made = match &stock {
         Some(s) => match std::fs::read(s) {
             Ok(b) => crate::compile_stock_start(&src, &name, &b),
@@ -767,7 +769,7 @@ unsafe fn themed_controls() {
 }
 
 /// When `elcompiler` was double-clicked, Windows gave it a console window of
-/// its own: close it, the window is what the person wants.
+/// its own: close it, the window is what the user wants.
 pub fn hide_own_console() {
     unsafe {
         let mut pids = [0u32; 4];

@@ -15,9 +15,30 @@ const RAM_END_UPGRADE: u32 = 0xF900;
 const STR_SIZE: u32 = 32;
 const STR_MAX: usize = 31;
 
+thread_local! {
+    /// The folder PROMPT's file names are taken from (the program's own).
+    static SOURCE_FOLDER: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the program being compiled is, for PROMPT's WAV files (the current
+/// folder when none is set). Set it before compiling, on the same thread.
+pub fn set_source_folder(p: Option<std::path::PathBuf>) {
+    SOURCE_FOLDER.with(|f| *f.borrow_mut() = p);
+}
+
+/// A PROMPT's WAV file as prompt bytes.
+fn load_prompt(name: &str) -> Result<Vec<u8>, String> {
+    let p = std::path::Path::new(name);
+    let full = if p.is_absolute() { p.to_path_buf() } else { SOURCE_FOLDER.with(|f| f.borrow().clone()).unwrap_or_default().join(p) };
+    let b = std::fs::read(&full).map_err(|e| format!("can't read {} ({})", full.display(), e))?;
+    crate::voice::wav_to_prompt(&b)
+}
+
 enum Block {
     If { next: Option<String>, end: String, line: usize },
-    For { var: String, lim: String, step: String, body: String, check: String, exit: String, line: usize },
+    /// `lim`: an operand (`(F_LIM_3)` or a number); `step`: a fixed step,
+    /// or the variable holding it.
+    For { var: String, lim: String, step: Result<i64, String>, body: String, check: String, exit: String, line: usize },
     While { top: String, exit: String, line: usize },
     Do { top: String, exit: String, line: usize },
 }
@@ -34,6 +55,8 @@ pub struct Gen {
     jumps: Vec<(String, usize)>,
     blocks: Vec<Block>,
     temps: usize,
+    /// Text temporaries made the text being built, and how often.
+    dests: BTreeMap<String, usize>,
     n: usize,
     line: usize,
 }
@@ -220,6 +243,152 @@ fn peephole(out: &mut Vec<String>) {
     }
 }
 
+/// `e` with the variables in `c` replaced by their values.
+fn sub_e(e: &Expr, c: &HashMap<String, i64>) -> Expr {
+    match e {
+        Expr::Var(v) => match c.get(v) {
+            Some(&n) => Expr::Num(n),
+            None => e.clone(),
+        },
+        Expr::Call(f, a) => Expr::Call(f.clone(), a.iter().map(|x| sub_e(x, c)).collect()),
+        Expr::Neg(x) => Expr::Neg(Box::new(sub_e(x, c))),
+        Expr::Not(x) => Expr::Not(Box::new(sub_e(x, c))),
+        Expr::Bin(op, l, r) => Expr::Bin(op, Box::new(sub_e(l, c)), Box::new(sub_e(r, c))),
+        _ => e.clone(),
+    }
+}
+
+fn sub_stmts(v: &[(usize, Stmt)], c: &HashMap<String, i64>) -> Vec<(usize, Stmt)> {
+    v.iter().map(|(l, s)| (*l, sub_stmt(s, c))).collect()
+}
+
+fn sub_stmt(s: &Stmt, c: &HashMap<String, i64>) -> Stmt {
+    let f = |e: &Expr| sub_e(e, c);
+    let cond = |x: &Option<Cond>| match x {
+        Some(Cond::While(e)) => Some(Cond::While(f(e))),
+        Some(Cond::Until(e)) => Some(Cond::Until(f(e))),
+        None => None,
+    };
+    match s {
+        Stmt::Let(t, e) => {
+            let t = match t {
+                Target::Elem(n, i) => Target::Elem(n.clone(), f(i)),
+                t => t.clone(),
+            };
+            Stmt::Let(t, f(e))
+        }
+        Stmt::Print(items, nl) => Stmt::Print(
+            items
+                .iter()
+                .map(|i| match i {
+                    PrintItem::Expr(e) => PrintItem::Expr(f(e)),
+                    PrintItem::Tab => PrintItem::Tab,
+                })
+                .collect(),
+            *nl,
+        ),
+        Stmt::If(e, a, b) => Stmt::If(f(e), sub_stmts(a, c), sub_stmts(b, c)),
+        Stmt::IfBlock(e) => Stmt::IfBlock(f(e)),
+        Stmt::ElseIf(e) => Stmt::ElseIf(f(e)),
+        Stmt::For(v, a, b, st) => Stmt::For(v.clone(), f(a), f(b), st.as_ref().map(f)),
+        Stmt::While(e) => Stmt::While(f(e)),
+        Stmt::Do(x) => Stmt::Do(cond(x)),
+        Stmt::Loop(x) => Stmt::Loop(cond(x)),
+        Stmt::Pause(e) => Stmt::Pause(f(e)),
+        Stmt::Say(e, p, m) => Stmt::Say(f(e), p.as_ref().map(f), m.as_ref().map(f)),
+        Stmt::Dial(e) => Stmt::Dial(f(e)),
+        Stmt::Out(a, b) => Stmt::Out(f(a), f(b)),
+        Stmt::Poke(a, b) => Stmt::Poke(f(a), f(b)),
+        Stmt::NvPoke(a, b) => Stmt::NvPoke(f(a), f(b)),
+        Stmt::ModemOut(e) => Stmt::ModemOut(f(e)),
+        s => s.clone(),
+    }
+}
+
+/// The number variables an expression reads.
+fn reads(e: &Expr, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Var(v) => {
+            out.insert(v.clone());
+        }
+        Expr::Call(_, a) => a.iter().for_each(|x| reads(x, out)),
+        Expr::Neg(x) | Expr::Not(x) => reads(x, out),
+        Expr::Bin(_, l, r) => {
+            reads(l, out);
+            reads(r, out);
+        }
+        _ => {}
+    }
+}
+
+/// How many times each number variable is set (a FOR counts twice).
+fn count_sets(v: &[(usize, Stmt)], n: &mut HashMap<String, usize>) {
+    for (_, s) in v {
+        match s {
+            Stmt::Let(Target::Var(x), _) => *n.entry(x.clone()).or_default() += 1,
+            Stmt::For(x, ..) => *n.entry(x.clone()).or_default() += 2,
+            Stmt::If(_, a, b) => {
+                count_sets(a, n);
+                count_sets(b, n);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fixed values: a number variable set once, to a constant, in the
+/// straight run of statements the program starts with (before any label,
+/// jump, IF or loop) and not read before that, holds that value wherever it
+/// is read. Its reads become the number (so `NVOPT + &H240` is worked out
+/// now) and it needs no RAM. A SLEEP restart runs the same lines again.
+fn propagate(stmts: &[(usize, Stmt)]) -> Vec<(usize, Stmt)> {
+    let mut sets = HashMap::new();
+    count_sets(stmts, &mut sets);
+    let mut c: HashMap<String, i64> = HashMap::new();
+    let mut read = BTreeSet::new();
+    let mut drop = BTreeSet::new();
+    for (i, (_, s)) in stmts.iter().enumerate() {
+        let s = sub_stmt(s, &c);
+        match &s {
+            Stmt::Label(_) | Stmt::If(..) | Stmt::IfBlock(_) | Stmt::ElseIf(_) | Stmt::Else | Stmt::EndIf | Stmt::For(..) | Stmt::Next(_)
+            | Stmt::While(_) | Stmt::Wend | Stmt::Do(_) | Stmt::Loop(_) | Stmt::Exit(_) | Stmt::Goto(_) | Stmt::Gosub(_) | Stmt::Return
+            | Stmt::End | Stmt::Sleep => break,
+            Stmt::Let(Target::Var(n), e) if !is_str(e) && sets.get(n) == Some(&1) && !read.contains(n) => {
+                if let Some(v) = fold(e) {
+                    c.insert(n.clone(), v);
+                    drop.insert(i);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        // what this statement reads (its other expressions)
+        let mut r = BTreeSet::new();
+        if let Stmt::Let(Target::Elem(_, x), _) = &s {
+            reads(x, &mut r);
+        }
+        match &s {
+            Stmt::Let(_, e) | Stmt::Pause(e) | Stmt::Dial(e) | Stmt::ModemOut(e) => reads(e, &mut r),
+            Stmt::Say(a, b, c) => {
+                reads(a, &mut r);
+                b.iter().chain(c.iter()).for_each(|x| reads(x, &mut r));
+            }
+            Stmt::Out(a, b) | Stmt::Poke(a, b) | Stmt::NvPoke(a, b) => {
+                reads(a, &mut r);
+                reads(b, &mut r);
+            }
+            Stmt::Print(items, _) => items.iter().for_each(|it| {
+                if let PrintItem::Expr(e) = it {
+                    reads(e, &mut r)
+                }
+            }),
+            _ => {}
+        }
+        read.extend(r);
+    }
+    stmts.iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, (l, s))| (*l, sub_stmt(s, &c))).collect()
+}
+
 fn shown(label: &str) -> String {
     label.trim_start_matches("L_").trim_start_matches("U_").to_string()
 }
@@ -238,6 +407,7 @@ impl Gen {
             jumps: Vec::new(),
             blocks: Vec::new(),
             temps: 0,
+            dests: BTreeMap::new(),
             n: 0,
             line: 0,
         }
@@ -297,6 +467,7 @@ impl Gen {
     /// after the image's marks and the code starts right after the runtime,
     /// flowing around its fixed SAY block (FLOW), all below the trampoline.
     pub fn program_for(mut self, stmts: &[(usize, Stmt)], name: &str, upgrade: bool) -> R<String> {
+        let stmts = &propagate(stmts);
         // arrays first, so DIM can come anywhere
         for (line, s) in stmts {
             if let Stmt::Dim(v) = s {
@@ -307,6 +478,16 @@ impl Gen {
                     if self.arrays.insert(n.clone(), size + 1).is_some() {
                         return Err(format!("line {}: the array {} is DIMmed twice", line, n));
                     }
+                }
+            }
+        }
+        // recordings carried in the program
+        let mut prompts: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+        for (line, s) in stmts {
+            if let Stmt::Prompt(n, f) = s {
+                let d = load_prompt(f).map_err(|e| format!("line {}: PROMPT {}: {}", line, n, e))?;
+                if prompts.insert(*n, d).is_some() {
+                    return Err(format!("line {}: PROMPT {} is given twice", line, n));
                 }
             }
         }
@@ -325,6 +506,20 @@ impl Gen {
             return Err(format!("line {}: {}", line, what));
         }
         self.e("JP RT_END");
+        let set = |t: &str| ["        PUSH HL".to_string(), format!("        LD HL,{}", t), "        LD (RT_SDEST),HL".to_string(), "        POP HL".to_string()];
+        for (t, uses) in std::mem::take(&mut self.dests) {
+            let call = format!("        CALL D_{}", t);
+            if uses == 1 {
+                // once: in place
+                if let Some(i) = self.out.iter().position(|l| *l == call) {
+                    self.out.splice(i..=i, set(&t));
+                }
+            } else {
+                self.out.push(format!("D_{}:", t));
+                self.out.extend(set(&t));
+                self.out.push("        RET".into());
+            }
+        }
         for (l, line) in &self.jumps {
             if !self.labels.contains(l) {
                 return Err(format!("line {}: there is no line or label {}", line, shown(l)));
@@ -332,8 +527,11 @@ impl Gen {
         }
 
         peephole(&mut self.out);
-        if self.out.iter().any(|l| l.contains("RT_COLLECT") || l.contains("RT_REFUND")) {
-            // have the coin relay charged whenever the handset is lifted
+        if self.out.iter().any(|l| l.contains("RT_COLLECT") || l.contains("RT_REFUND"))
+            && !self.out.iter().any(|l| l.contains("RT_CHARGENOW"))
+        {
+            // have the coin relay charged whenever the handset is lifted (a
+            // program with CHARGE does it itself, when it wants)
             self.out.splice(1..1, ["        LD A,1".to_string(), "        LD (RT_COINUSE),A".to_string()]);
         }
         let mut asm = String::new();
@@ -353,6 +551,32 @@ impl Gen {
             let mut b = vec![s.len().to_string()];
             b.extend(s.bytes().map(|c| c.to_string()));
             asm.push_str(&format!("STR_{}: DB {}\n", i, b.join(",")));
+        }
+        // the program's own prompts (PROMPT n, "file.wav"; SAY n, 2): a table
+        // of start, length and the physical 64 KB bank the codec's DMA reads
+        // them from (an upgrade image sits in the low RAM, 20000-27FFF; a ROM
+        // build's program is the ROM itself, 00000-0DFFF), then the sound
+        let bank = if upgrade { 2 } else { 0 };
+        let count = prompts.keys().next_back().map(|n| n + 1).unwrap_or(0);
+        asm.push_str(&format!("\n; the program's own prompts (SAY n, 2)\nRT_VCOUNT EQU {}\n", count));
+        let table: Vec<String> = (0..count)
+            .map(|n| match prompts.get(&n) {
+                Some(d) => format!("VP_{},{},{}", n, d.len(), bank),
+                None => "0,0,0".to_string(),
+            })
+            .collect();
+        if table.is_empty() {
+            asm.push_str("RT_VTAB:\n");
+        } else {
+            asm.push_str(&format!("RT_VTAB: DW {}\n", table.join(",")));
+        }
+        // one line each, so a prompt is never split; biggest first, so in an
+        // upgrade image (where a prompt that would run into the SAY block
+        // moves past it whole) the room below that block is filled best
+        let mut order: Vec<(&i64, &Vec<u8>)> = prompts.iter().collect();
+        order.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(b.0)));
+        for (n, d) in order {
+            asm.push_str(&format!("VP_{}: DB {}\n", n, d.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")));
         }
         asm.push_str("\n; variables (RAM)\n");
         let mut at = RAM_START;
@@ -479,23 +703,45 @@ impl Gen {
                 }
                 let vl = self.var(v);
                 let k = self.hidden.len();
-                let lim = format!("F_LIM_{}", k);
-                let stp = format!("F_STEP_{}", k);
-                self.hidden.push(lim.clone());
-                self.hidden.push(stp.clone());
                 self.int(a, 0)?;
-                self.e(format!("LD ({}),HL", vl));
-                self.int(b, 0)?;
-                self.e(format!("LD ({}),HL", lim));
-                match step {
-                    Some(s) => self.int(s, 0)?,
-                    None => self.e("LD HL,1"),
+                // the check stores the counter from HL; a limit or step worked
+                // out now may read the counter, so it is set first then
+                let later = fold(b).is_none() || step.as_ref().is_some_and(|s| fold(s).is_none());
+                if later {
+                    self.e(format!("LD ({}),HL", vl));
                 }
-                self.e(format!("LD ({}),HL", stp));
+                // a fixed limit or step is written into the loop's code
+                let lim = match fold(b) {
+                    Some(n) => format!("{}", n & 0xFFFF),
+                    None => {
+                        let l = format!("F_LIM_{}", k);
+                        self.hidden.push(l.clone());
+                        self.int(b, 0)?;
+                        self.e(format!("LD ({}),HL", l));
+                        format!("({})", l)
+                    }
+                };
+                let stp = match step {
+                    None => Ok(1),
+                    Some(s) => match fold(s) {
+                        Some(n) => Ok(n),
+                        None => {
+                            let st = format!("F_STEP_{}", k);
+                            self.hidden.push(st.clone());
+                            self.int(s, 0)?;
+                            self.e(format!("LD ({}),HL", st));
+                            Err(st)
+                        }
+                    },
+                };
+                if later {
+                    self.e(format!("LD HL,({})", vl));
+                }
                 let top = self.fresh();
                 let check = self.fresh();
                 let exit = self.fresh();
-                // first check before the first pass (FOR I = 1 TO 0 runs no times)
+                // first check before the first pass (FOR I = 1 TO 0 runs no
+                // times), with the counter's first value in HL
                 self.e(format!("JP {}", check));
                 self.label(&top);
                 // the body follows; NEXT finishes it
@@ -512,17 +758,44 @@ impl Gen {
                 }
                 let vl = format!("V_{}", var);
                 self.e(format!("LD HL,({})", vl));
-                self.e(format!("LD DE,({})", step));
-                self.e("ADD HL,DE");
-                self.e(format!("LD ({}),HL", vl));
+                match &step {
+                    Ok(1) => self.e("INC HL"),
+                    Ok(-1) => self.e("DEC HL"),
+                    Ok(n) => {
+                        self.e(format!("LD DE,{}", n & 0xFFFF));
+                        self.e("ADD HL,DE");
+                    }
+                    Err(s) => {
+                        self.e(format!("LD DE,({})", s));
+                        self.e("ADD HL,DE");
+                    }
+                }
+                // the check: HL holds the counter's new value
                 self.label(&check);
-                self.e(format!("LD HL,({})", vl));
-                self.e(format!("LD DE,({})", lim));
-                self.e(format!("LD BC,({})", step));
-                self.e("CALL RT_FORCHK");
-                self.e("LD A,H");
-                self.e("OR L");
-                self.e(format!("JP Z,{}", body));
+                self.e(format!("LD ({}),HL", vl));
+                match &step {
+                    // going up: again while not (limit < counter)
+                    Ok(n) if *n >= 0 => {
+                        self.e("EX DE,HL");
+                        self.e(format!("LD HL,{}", lim));
+                        self.e("CALL RT_SCMP");
+                        self.e(format!("JP NC,{}", body));
+                    }
+                    // going down: again while not (counter < limit)
+                    Ok(_) => {
+                        self.e(format!("LD DE,{}", lim));
+                        self.e("CALL RT_SCMP");
+                        self.e(format!("JP NC,{}", body));
+                    }
+                    Err(s) => {
+                        self.e(format!("LD DE,{}", lim));
+                        self.e(format!("LD BC,({})", s));
+                        self.e("CALL RT_FORCHK");
+                        self.e("LD A,H");
+                        self.e("OR L");
+                        self.e(format!("JP Z,{}", body));
+                    }
+                }
                 self.label(&exit);
             }
             Stmt::While(c) => {
@@ -586,7 +859,12 @@ impl Gen {
                 self.int(e, 0)?;
                 self.e("CALL RT_PAUSE");
             }
-            Stmt::Say(n, page) => {
+            Stmt::Say(n, page, most) => {
+                if let Some(m) = most {
+                    // RT_SAY takes it (and clears it) as it starts
+                    self.int(m, 0)?;
+                    self.e("LD (RT_SAYMAX),HL");
+                }
                 self.int(n, 0)?;
                 match page {
                     Some(p) => {
@@ -617,6 +895,8 @@ impl Gen {
                 self.e("CALL RT_DIAL");
             }
             Stmt::Collect => self.e("CALL RT_COLLECT"),
+            Stmt::Charge => self.e("CALL RT_CHARGENOW"),
+            Stmt::Prompt(..) => {} // placed with the program's data
             Stmt::Refund => self.e("CALL RT_REFUND"),
             Stmt::ClearKeys => self.e("CALL RT_CLEARKEYS"),
             Stmt::Sleep => self.e("CALL RT_SLEEP"),
@@ -679,6 +959,15 @@ impl Gen {
                 if is_str(e) {
                     return self.err("arrays hold numbers only");
                 }
+                if let (Some(k), Some(&size)) = (fold(i), self.arrays.get(n)) {
+                    let k = k & 0xFFFF;
+                    if k < size {
+                        // a fixed element: stored like a variable
+                        self.int(e, 0)?;
+                        self.e(format!("LD (A_{}+{}),HL", n, k * 2));
+                        return Ok(());
+                    }
+                }
                 self.elem_addr(n, i)?;
                 self.load_de(e, 0)?;
                 self.e("LD (HL),E");
@@ -740,6 +1029,15 @@ impl Gen {
         }
         match c {
             Expr::Not(x) if boolean(x) => return self.branch(x, to, !when),
+            Expr::Not(x) if !is_str(x) => {
+                // NOT x is 0 only when x is -1 (FFFFh)
+                self.int(x, 0)?;
+                self.e("LD A,H");
+                self.e("AND L");
+                self.e("INC A");
+                self.e(format!("JP {},{}", if when { "NZ" } else { "Z" }, to));
+                return Ok(());
+            }
             Expr::Bin("AND", l, r) if boolean(l) && boolean(r) && pure(r) => {
                 if when {
                     let skip = self.fresh();
@@ -764,32 +1062,82 @@ impl Gen {
                 }
                 return Ok(());
             }
-            Expr::Bin(op, l, r) if matches!(*op, "=" | "<>" | "<" | ">" | "<=" | ">=") && !is_str(l) && !is_str(r) => {
+            Expr::Bin(op, l, r) if matches!(*op, "=" | "<>") && is_str(l) && is_str(r) => {
+                self.str_eq(l, r, 0)?;
+                let holds = if *op == "=" { "Z" } else { "NZ" };
+                let flag = if when { holds } else { invert(holds) };
+                self.e(format!("JP {},{}", flag, to));
+                return Ok(());
+            }
+            // a test of some bits of one byte: BIT, or AND
+            Expr::Bin("AND", l, r)
+                if !is_str(l) && fold(r).is_some_and(|k| {
+                    let k = k & 0xFFFF;
+                    k != 0 && (k <= 0xFF || k & 0xFF == 0)
+                }) =>
+            {
+                let k = fold(r).unwrap_or(0) & 0xFFFF;
                 self.int(l, 0)?;
-                let zero = fold(r) == Some(0);
+                let (reg, b) = if k <= 0xFF { ("L", k) } else { ("H", k >> 8) };
+                if b.count_ones() == 1 {
+                    self.e(format!("BIT {},{}", b.trailing_zeros(), reg));
+                } else {
+                    self.e(format!("LD A,{}", reg));
+                    self.e(format!("AND {}", b));
+                }
+                self.e(format!("JP {},{}", if when { "NZ" } else { "Z" }, to));
+                return Ok(());
+            }
+            Expr::Bin(op, l, r) if matches!(*op, "=" | "<>" | "<" | ">" | "<=" | ">=") && !is_str(l) && !is_str(r) => {
+                // against a constant, > n is >= n+1 and <= n is < n+1: no swap
+                let mut op: &str = op;
+                let k = fold(r);
+                let k = match (op, k) {
+                    (">", Some(n)) if n < 32767 => {
+                        op = ">=";
+                        Some(n + 1)
+                    }
+                    ("<=", Some(n)) if n < 32767 => {
+                        op = "<";
+                        Some(n + 1)
+                    }
+                    _ => k,
+                };
+                let rk = k.map(Expr::Num);
+                let r: &Expr = match &rk {
+                    Some(x) => x,
+                    None => r,
+                };
+                self.int(l, 0)?;
+                let zero = k == Some(0);
                 // the flag that says the comparison holds
-                let holds = if zero && matches!(*op, "=" | "<>") {
+                let holds = if matches!(op, "=" | "<>") && matches!(k, Some(-3..=3)) {
+                    // 0, or near it: counted down (or up) to 0
+                    let n = k.unwrap_or(0);
+                    for _ in 0..n.abs() {
+                        self.e(if n > 0 { "DEC HL" } else { "INC HL" });
+                    }
                     self.e("LD A,H");
                     self.e("OR L");
-                    if *op == "=" { "Z" } else { "NZ" }
-                } else if zero && matches!(*op, "<" | ">=") {
+                    if op == "=" { "Z" } else { "NZ" }
+                } else if zero && matches!(op, "<" | ">=") {
                     self.e("BIT 7,H");
-                    if *op == "<" { "NZ" } else { "Z" }
+                    if op == "<" { "NZ" } else { "Z" }
                 } else {
                     self.load_de(r, 0)?;
-                    match *op {
+                    match op {
                         "=" | "<>" => {
                             self.e("OR A");
                             self.e("SBC HL,DE");
-                            if *op == "=" { "Z" } else { "NZ" }
+                            if op == "=" { "Z" } else { "NZ" }
                         }
                         _ => {
                             // C when HL < DE (signed); > and <= swap the sides
-                            if matches!(*op, ">" | "<=") {
+                            if matches!(op, ">" | "<=") {
                                 self.e("EX DE,HL");
                             }
                             self.e("CALL RT_SCMP");
-                            if matches!(*op, "<" | ">") { "C" } else { "NC" }
+                            if matches!(op, "<" | ">") { "C" } else { "NC" }
                         }
                     }
                 };
@@ -851,12 +1199,7 @@ impl Gen {
             }
             Expr::Not(x) => {
                 self.int(x, d)?;
-                self.e("LD A,H");
-                self.e("CPL");
-                self.e("LD H,A");
-                self.e("LD A,L");
-                self.e("CPL");
-                self.e("LD L,A");
+                self.e("CALL RT_NOT");
             }
             Expr::Bin(op, l, r) => {
                 if is_str(l) || is_str(r) {
@@ -869,18 +1212,9 @@ impl Gen {
                         }
                         return self.err(format!("text can only be compared with = or <>, not {}", op));
                     }
-                    self.str_ptr(l, d)?;
-                    self.e("PUSH HL");
-                    self.str_ptr(r, d + 1)?;
-                    self.e("POP DE");
-                    self.e("CALL RT_SEQ");
+                    self.str_eq(l, r, d)?;
                     if *op == "<>" {
-                        self.e("LD A,H");
-                        self.e("CPL");
-                        self.e("LD H,A");
-                        self.e("LD A,L");
-                        self.e("CPL");
-                        self.e("LD L,A");
+                        self.e("CALL RT_NOT");
                     }
                     return Ok(());
                 }
@@ -953,13 +1287,9 @@ impl Gen {
                             }
                         }
                     }
-                    "AND" | "OR" | "XOR" => {
-                        for (a, b) in [("L", "E"), ("H", "D")] {
-                            self.e(format!("LD A,{}", a));
-                            self.e(format!("{} {}", op, b));
-                            self.e(format!("LD {},A", a));
-                        }
-                    }
+                    "AND" => self.e("CALL RT_AND"),
+                    "OR" => self.e("CALL RT_OR"),
+                    "XOR" => self.e("CALL RT_XOR"),
                     _ => return self.err(format!("unknown operator {}", op)),
                 }
             }
@@ -1019,6 +1349,9 @@ impl Gen {
                     "CREDIT" => simple(self, "LD HL,(RT_CREDIT)"),
                     "COIN" => simple(self, "CALL RT_COIN"),
                     "TICKS" => simple(self, "LD HL,(RT_TICKS)"),
+                    "COINTICKS" => simple(self, "LD HL,(RT_COINT)"),
+                    "HOUR" => simple(self, "CALL RT_HOURS"),
+                    "MINUTE" => simple(self, "CALL RT_MINS"),
                     "TRUE" => simple(self, "LD HL,0FFFFh"),
                     "FALSE" => simple(self, "LD HL,0"),
                     _ => return self.err(format!("{} gives text, not a number", f)),
@@ -1068,12 +1401,37 @@ impl Gen {
         Ok(())
     }
 
-    /// Make temporary `t` the text being built, keeping HL, DE and BC.
+    /// Make temporary `t` the text being built, keeping HL, DE, BC and the
+    /// flags: a call to a small routine the program carries (D_T_0...).
     fn set_dest(&mut self, t: &str) {
-        self.e("PUSH HL");
-        self.e(format!("LD HL,{}", t));
-        self.e("LD (RT_SDEST),HL");
-        self.e("POP HL");
+        *self.dests.entry(t.to_string()).or_default() += 1;
+        self.e(format!("CALL D_{}", t));
+    }
+
+    /// HL = true when two texts are equal, and Z set (RT_SEQ leaves it so).
+    /// A constant or variable is loaded straight into DE.
+    fn str_eq(&mut self, l: &Expr, r: &Expr, d: usize) -> R<()> {
+        let simple = |e: &Expr| matches!(e, Expr::Str(_) | Expr::StrVar(_));
+        // equal either way round, and a simple text has no side effects
+        let (l, r) = if simple(l) && !simple(r) { (r, l) } else { (l, r) };
+        self.str_ptr(l, d)?;
+        match r {
+            Expr::Str(s) => {
+                let s = self.literal(s)?;
+                self.e(format!("LD DE,{}", s));
+            }
+            Expr::StrVar(v) => {
+                let s = self.strvar(v);
+                self.e(format!("LD DE,{}", s));
+            }
+            _ => {
+                self.e("PUSH HL");
+                self.str_ptr(r, d + 1)?;
+                self.e("POP DE");
+            }
+        }
+        self.e("CALL RT_SEQ");
+        Ok(())
     }
 
     /// Add text expression `e` to temporary `d` (already started).
